@@ -2,48 +2,52 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Prakrit Dictionary Engine — Review</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+Devanagari:wght@400;600&family=Georgia&display=swap" rel="stylesheet">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<!-- pdf.js 3.11.174 is served by the app itself (vendor/pdfjs), so the dictionary also works without internet. -->
+<script src="vendor/pdfjs/pdf.min.js"></script>
 <link rel="stylesheet" href="style.css">
+<script src="demo/demo-api.js"></script>
 </head>
 <body>
 
 <header>
   <h1>Prakrit Dictionary Engine<small>Entry &amp; Citation Review</small></h1>
-  <button id="openDictBtn">Open Dictionary JSON…</button>
-  <button id="saveDictBtn" class="primary" disabled>Save Dictionary</button>
   <div class="jump-wrap">
-    <input id="jumpBox" placeholder="Jump to word…" autocomplete="off">
+    <input id="jumpBox" placeholder="Jump to word (Devanagari or IAST)…" autocomplete="off">
     <div id="jumpList" hidden></div>
   </div>
+  <a id="wordListBtn" class="header-btn" href="wordlist.html" title="Browse all words letter by letter, with sample sentences and AI scores, and hide the noise">Word list</a>
   <div class="spacer"></div>
   <span id="status"></span>
+  <button id="exportAllBtn" type="button" hidden title="Download every completed word (visible occurrences only) as one text file">Export completed</button>
+  <div class="user-wrap">
+    <button id="userLabel" type="button" aria-haspopup="true" aria-expanded="false"></button>
+    <div id="userMenu" hidden>
+      <a id="progressLink" href="progress.html" hidden>Progress</a>
+      <a id="usersLink" href="users.html" hidden>User management</a>
+      <button id="logoutBtn" type="button">Log out</button>
+    </div>
+  </div>
 </header>
 
 <main>
   <div class="pane">
     <div class="pane-head">Entry</div>
-    <div id="entryWrap"><div class="placeholder" id="entryPlaceholder">Open a dictionary JSON file to begin</div></div>
+    <div id="entryWrap"><div class="placeholder" id="entryPlaceholder">Loading…</div></div>
   </div>
   <div class="pane">
     <div class="pane-head">
       <span>Source PDF</span>
       <span class="book-tag" id="bookTag"></span>
-      <!--
-        POC NOTE: bookSelect + the three "Load …" buttons below are a manual
-        stand-in for per-book asset loading. In production, the matching PDF /
-        lines CSV should be auto-resolved from `book_name`
-        with no dropdown or file picker needed. See the banner comment at the
-        top of app.js for details on what to replace.
-      -->
-      <select id="bookSelect" disabled hidden></select>
-      <button id="openPdfBtn" disabled>Load PDF for book…</button>
-      <button id="openTagBtn" disabled>Load Lines CSV…</button>
+      <div class="fill"></div>
+      <button id="pageTextBtn" type="button" title="Switch between the page image and its OCR'd text, which you can select and copy">View Page Text</button>
       <div class="row-break"></div>
-      <label class="highlight-toggle" title="Draw a box around the selected occurrence's word, and center the view on it">
+      <label class="highlight-toggle" title="Draw a box around the selected occurrence's word">
         <input type="checkbox" id="highlightToggle" checked> Highlight word
       </label>
       <label class="highlight-toggle" title="Draw a faint box around the whole line the word is on">
@@ -62,10 +66,37 @@
       <button id="zoomInBtn" disabled>+</button>
       <button id="zoomResetBtn" disabled>Fit</button>
     </div>
-    <div id="pdfViewport"><div class="placeholder" id="pdfPlaceholder">Load a PDF for a book to view pages here</div></div>
+    <div id="pdfViewport"><div class="placeholder" id="pdfPlaceholder">Select an occurrence to view its page here</div></div>
+    <div id="pageText" hidden></div>
   </div>
 </main>
 
+<div id="loginOverlay" hidden>
+  <form id="loginForm" class="login-card" autocomplete="on">
+    <h2>Prakrit Dictionary Engine<small>Entry &amp; Citation Review</small></h2>
+    <label>Username <input id="loginUser" name="username" autocomplete="username" required autofocus></label>
+    <label>Password <input id="loginPass" name="password" type="password" autocomplete="current-password" required></label>
+    <div id="loginError" role="alert"></div>
+    <button class="primary" type="submit">Log in</button>
+  </form>
+</div>
+
+<div id="dupOverlay" class="modal-overlay" hidden>
+  <form id="dupForm" class="modal-card" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="dupTitle">
+    <h2 id="dupTitle">Duplicate entry</h2>
+    <p id="dupIntro" class="dup-intro"></p>
+    <label>New headword
+      <input id="dupInput" spellcheck="false" maxlength="200" placeholder="Devanagari or IAST"></label>
+    <div id="dupPreview" class="dup-preview" aria-live="polite"></div>
+    <p class="dup-note">Each copy keeps the context and specification. Grammar and meaning are left empty, and the copies start unlocked.</p>
+    <div class="modal-actions">
+      <button type="button" id="dupCancel">Cancel</button>
+      <button type="submit" class="primary" id="dupSave" disabled>Save</button>
+    </div>
+  </form>
+</div>
+
+<script src="ocrline.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

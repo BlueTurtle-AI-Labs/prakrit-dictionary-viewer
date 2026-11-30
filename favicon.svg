@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <rect width="64" height="64" rx="14" fill="#7a2e1d"/>
+  <rect x="5" y="5" width="54" height="54" rx="10" fill="none" stroke="#e8c27a" stroke-width="2"/>
+  <text x="32" y="45" text-anchor="middle" font-family="'Noto Serif Devanagari','Nirmala UI','Mangal',serif" font-size="34" font-weight="700" fill="#f6e7c1">प्र</text>
+</svg>

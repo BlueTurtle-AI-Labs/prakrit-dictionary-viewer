@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Users — Prakrit Dictionary Engine</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="stylesheet" href="style.css">
+<script src="demo/demo-api.js"></script>
+</head>
+<body>
+
+<header>
+  <h1>Prakrit Dictionary Engine<small>User management</small></h1>
+  <div class="spacer"></div>
+  <a class="header-link" href="./">← Back to the dictionary</a>
+</header>
+
+<div class="progress-page">
+  <div id="users" class="users-page"><p class="prog-message">Loading…</p></div>
+</div>
+
+<div id="removeOverlay" class="modal-overlay" hidden>
+  <form id="removeForm" class="modal-card" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="removeTitle">
+    <h2 id="removeTitle">Remove user</h2>
+    <p id="removeIntro" class="dup-intro"></p>
+    <label>Type <span id="removePhrase" class="remove-phrase"></span> to confirm
+      <input id="removeInput" class="user-input" spellcheck="false" autocomplete="off"></label>
+    <div class="modal-actions">
+      <button type="button" id="removeCancel">Cancel</button>
+      <button type="submit" class="primary danger" id="removeConfirm" disabled>Remove</button>
+    </div>
+  </form>
+</div>
+
+<div id="passwordOverlay" class="modal-overlay" hidden>
+  <form id="passwordForm" class="modal-card" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="passwordTitle">
+    <h2 id="passwordTitle">New password</h2>
+    <p id="passwordIntro" class="dup-intro"></p>
+    <label>New password (at least 8 characters)
+      <span class="pw-row"><input id="passwordInput" class="user-input" type="text" minlength="8" maxlength="200" autocomplete="new-password">
+      <button type="button" id="passwordGenerate">Generate</button></span></label>
+    <div id="passwordError" class="user-error" aria-live="polite"></div>
+    <div class="modal-actions">
+      <button type="button" id="passwordCancel">Cancel</button>
+      <button type="submit" class="primary" id="passwordSave">Save</button>
+    </div>
+  </form>
+</div>
+
+<script src="users.js"></script>
+</body>
+</html>

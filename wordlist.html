@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Word list — Prakrit Dictionary Engine</title>
+<link rel="icon" type="image/svg+xml" href="favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Serif+Devanagari:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="demo/demo-api.js"></script>
+</head>
+<body>
+
+<header>
+  <h1>Prakrit Dictionary Engine<small>Word list</small></h1>
+  <a class="header-btn" href="./">← Back to the dictionary</a>
+  <div class="spacer"></div>
+  <span id="wlUser" class="wl-user"></span>
+</header>
+
+<div class="wl-page" id="wlPage">
+  <nav id="alphabet" class="wl-alphabet" aria-label="Initial letter"><p class="prog-message">Loading…</p></nav>
+
+  <div id="wlBody" hidden>
+    <div class="wl-tools">
+      <label class="wl-field">Starts with
+        <input id="wlPrefix" class="wl-prefix" type="search" spellcheck="false" autocomplete="off" maxlength="100"
+               placeholder="e.g. पइट्ठ or paiṭṭha" title="List only the words that start with these letters (Devanagari or IAST). Clicking a letter above clears it."></label>
+      <label class="wl-field">Show
+        <select id="wlShow">
+          <option value="all">All words</option>
+          <option value="included">Visible only</option>
+          <option value="hidden">Hidden only</option>
+        </select></label>
+      <label class="wl-field">Per page
+        <select id="wlPageSize">
+          <option>25</option><option selected>50</option><option>100</option><option>200</option><option>500</option>
+        </select></label>
+      <div class="spacer"></div>
+      <div class="wl-pager" data-pager></div>
+    </div>
+    <div id="wlFlash" class="wl-flash" aria-live="polite" hidden></div>
+    <div id="wlTableWrap" class="wl-table-wrap"></div>
+    <div class="wl-tools wl-tools-bottom">
+      <span id="wlSummary" class="wl-summary"></span>
+      <div class="spacer"></div>
+      <div class="wl-pager" data-pager></div>
+    </div>
+  </div>
+</div>
+
+<div id="dupOverlay" class="modal-overlay" hidden>
+  <form id="dupForm" class="modal-card" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="dupTitle">
+    <h2 id="dupTitle">Duplicate word</h2>
+    <p id="dupIntro" class="dup-intro"></p>
+    <label>Correct spelling
+      <input id="dupInput" spellcheck="false" maxlength="200" placeholder="Devanagari or IAST"></label>
+    <div id="dupPreview" class="dup-preview" aria-live="polite"></div>
+    <label class="wl-check"><input type="checkbox" id="dupHide"> <span id="dupHideLabel"></span></label>
+    <p class="dup-note">Each copy keeps the context and specification. Grammar and meaning are left empty, and the copies start unlocked.</p>
+    <div class="modal-actions">
+      <button type="button" id="dupCancel">Cancel</button>
+      <button type="submit" class="primary" id="dupSave" disabled>Duplicate</button>
+    </div>
+  </form>
+</div>
+
+<script src="wordlist.js"></script>
+</body>
+</html>
