@@ -79,7 +79,7 @@ function readUrl(){
   state = {
     letter: p.get('letter') || '',
     prefix: (p.get('prefix') || '').trim(),
-    show: ['included', 'hidden'].includes(p.get('show')) ? p.get('show') : 'all',
+    show: ['included', 'hidden', 'completed', 'duplicated'].includes(p.get('show')) ? p.get('show') : 'all',
     page: Math.max(1, parseInt(p.get('page'), 10) || 1),
     page_size: [25, 50, 100, 200, 500].includes(+p.get('size')) ? +p.get('size') : 50,
   };
@@ -255,7 +255,8 @@ function rowHtml(w){
 
 function renderTable(keepScroll){
   const d = data;
-  const what = d.show === 'hidden' ? 'hidden words' : d.show === 'included' ? 'visible words' : 'words';
+  const what = {hidden: 'hidden words', included: 'visible words', completed: 'completed words',
+    duplicated: 'duplicated words'}[d.show] || 'words';
   const where = d.prefix ? `starting with ${d.prefix}`
     : d.letter === 'other' ? 'starting with other characters' : `starting with ${d.letter}`;
   el('wlSummary').textContent = `${fmt(d.total)} ${what} ${where}`;

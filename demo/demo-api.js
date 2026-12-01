@@ -816,14 +816,16 @@ route('GET', '/api/wordlist', ({q}) => {
   let prefix = (q.get('prefix') || '').split(/\s+/).join('');
   if (prefix && hasLatin(prefix)) prefix = fromIast(prefix);
   const show = q.get('show') || 'all';
-  if (!['all', 'included', 'hidden'].includes(show)) throw new HttpError(422, 'Unknown show filter');
+  if (!['all', 'included', 'hidden', 'completed', 'duplicated'].includes(show)) throw new HttpError(422, 'Unknown show filter');
   const pageSize = Math.min(500, Math.max(10, Number(q.get('page_size') || 50)));
   if (prefix){
     letter = letterOf(prefix);
     if (cpLen(prefix) === 1 && letter !== OTHER) prefix = '';
   } else if (letter !== OTHER && !LETTERS.has(letter)) throw new HttpError(422, 'Unknown letter');
   const inScope = prefix ? w => w.word.startsWith(prefix) : w => letterOf(w.word) === letter;
-  const shown = show === 'hidden' ? w => w.is_hidden : show === 'included' ? w => !w.is_hidden : () => true;
+  const byCopy = w => { const list = occsOf(w.id); return list.length > 0 && list.every(o => o.copied_from != null); };
+  const shown = {hidden: w => w.is_hidden, included: w => !w.is_hidden, completed: w => w.is_complete,
+    duplicated: byCopy}[show] || (() => true);
   const all = db.sorted.filter(w => inScope(w) && shown(w));
   const pages = Math.max(1, Math.ceil(all.length / pageSize));
   const page = Math.min(Math.max(1, Number(q.get('page') || 1)), pages);
@@ -911,7 +913,7 @@ function addDemoUi(){
   if (form){
     const box = document.createElement('div');
     box.className = 'demo-accounts';
-    box.innerHTML = '<p>Demo with a small sample (three books). Changes are saved in this browser only. '
+    box.innerHTML = '<p>Demo with a small sample (a few pages of six books). Changes are saved in this browser only. '
       + 'Pick an account to log in:</p>'
       + DEMO_ACCOUNTS.map(([u, p, what]) => `<button type="button" data-u="${u}" data-p="${p}"><b>${u}</b> / ${p}<br><span>${what}</span></button>`).join('');
     box.addEventListener('click', e => {
