@@ -1,11 +1,13 @@
 // User management page (admins only): add users, change their role or password, remove and restore
 // them. Removing deactivates the account (their name stays on the work they did); the admin must type
-// "Remove <username>" to confirm, and can't remove themselves. The API refuses other roles (403).
+// "Remove <username>" to confirm, and can't remove themselves. Each editor works under a chief
+// editor, who reviews the words they send from their word queue. The API refuses other roles (403).
 const el = id => document.getElementById(id);
 const box = el('users');
 const ROLES = [['viewer', 'Viewer'], ['editor', 'Editor'], ['chief_editor', 'Chief editor'], ['admin', 'Admin']];
-const ROLE_HELP = 'Viewer: browse, copy and export completed words. Editor: + edit, lock, hide and duplicate. '
-  + 'Chief editor: + mark words complete, progress page. Admin: + this page.';
+const ROLE_HELP = 'Viewer: browse, copy and export completed words. Editor: + edit, lock, hide and duplicate, take '
+  + 'words and send them to their chief editor for review. Chief editor: + review and mark words complete, progress '
+  + 'page. Admin: + this page.';
 let users = [];
 let meId = null;
 let flash = '';   // one-line result of the last action, shown above the list
@@ -64,6 +66,20 @@ function roleSelect(u){
     + '</select>';
 }
 
+// An editor's chief editor (reviews the words they send). Other roles have none.
+function chiefOptions(selected){
+  const chiefs = users.filter(c => c.is_active && c.role === 'chief_editor');
+  return `<option value="">— none —</option>` + chiefs.map(c =>
+    `<option value="${c.id}"${c.id === selected ? ' selected' : ''}>${escapeHtml(c.display_name)}</option>`).join('');
+}
+
+function chiefSelect(u){
+  if (u.role !== 'editor') return '<span class="muted">—</span>';
+  return `<select class="chief-select${u.chief_editor_id ? '' : ' is-missing'}" data-id="${u.id}"
+    title="${u.chief_editor_id ? 'Reviews the words this editor sends' : 'No chief editor: this editor can\'t send words for review'}">`
+    + chiefOptions(u.chief_editor_id) + '</select>';
+}
+
 function userRow(u){
   const self = u.id === meId;
   return `<tr>
@@ -71,6 +87,7 @@ function userRow(u){
     <td><input class="name-input user-input" data-id="${u.id}" value="${escapeHtml(u.display_name)}" maxlength="100"
          title="Shown next to this user's edits"></td>
     <td>${roleSelect(u)}</td>
+    <td>${chiefSelect(u)}</td>
     <td class="muted">${escapeHtml(formatWhen(u.last_login_at))}</td>
     <td class="user-actions">
       <button type="button" data-password="${u.id}">Set password</button>
@@ -86,7 +103,7 @@ function render(){
     <section class="prog-card">
       <div class="prog-label">Users (${active.length})</div>
       <div class="table-wrap"><table class="users-table">
-        <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Last login</th><th></th></tr></thead>
+        <thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Chief editor</th><th>Last login</th><th></th></tr></thead>
         <tbody>${active.map(userRow).join('')}</tbody>
       </table></div>
       <p class="prog-note">${ROLE_HELP} Changes to the name and role are saved at once.</p>
@@ -99,6 +116,7 @@ function render(){
                pattern="[A-Za-z0-9._\\-]{2,40}" title="2-40 letters, digits, dots, dashes or underscores"></label>
         <label>Name<input id="newName" class="user-input" maxlength="100" required placeholder="e.g. Dr. Asha Rao"></label>
         <label>Role<select id="newRole">${ROLES.map(([v, label]) => `<option value="${v}"${v === 'editor' ? ' selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label id="newChiefRow">Chief editor<select id="newChief">${chiefOptions(null)}</select></label>
         <label>Password<span class="pw-row"><input id="newPassword" class="user-input" type="text" minlength="8" maxlength="200"
                required autocomplete="new-password"><button type="button" id="newGenerate">Generate</button></span></label>
         <div class="add-user-foot">
@@ -138,6 +156,14 @@ function wire(){
     const u = users.find(x => x.id === +sel.dataset.id);
     run(() => api(`/api/users/${u.id}`, 'PUT', {role: sel.value}), `${u.username} is now ${sel.selectedOptions[0].text.toLowerCase()}`);
   }));
+  box.querySelectorAll('.chief-select').forEach(sel => sel.addEventListener('change', () => {
+    const u = users.find(x => x.id === +sel.dataset.id);
+    const chief = sel.value ? +sel.value : null;
+    run(() => api(`/api/users/${u.id}`, 'PUT', {chief_editor_id: chief}),
+        chief ? `${u.username} now works under ${sel.selectedOptions[0].text}` : `${u.username} has no chief editor now`);
+  }));
+  // Only editors have a chief editor.
+  el('newRole').addEventListener('change', () => { el('newChiefRow').hidden = el('newRole').value !== 'editor'; });
   box.querySelectorAll('.name-input').forEach(inp => inp.addEventListener('change', () => {
     const u = users.find(x => x.id === +inp.dataset.id);
     run(() => api(`/api/users/${u.id}`, 'PUT', {display_name: inp.value}), `Saved the name of ${u.username}`);
@@ -152,7 +178,8 @@ function wire(){
   el('addForm').addEventListener('submit', async e => {
     e.preventDefault();
     const body = {username: el('newUsername').value.trim(), display_name: el('newName').value,
-                  role: el('newRole').value, password: el('newPassword').value};
+                  role: el('newRole').value, password: el('newPassword').value,
+                  chief_editor_id: el('newRole').value === 'editor' && el('newChief').value ? +el('newChief').value : null};
     try {
       await api('/api/users', 'POST', body);
     } catch(err){

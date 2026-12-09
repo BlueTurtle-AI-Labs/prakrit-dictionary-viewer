@@ -1,9 +1,10 @@
 // Word list page: pick an initial letter, then page through its words in a table with their
 // occurrence count, sample sentences and AI confidence score. Editors include/hide each word and
-// duplicate a misread word under its correct spelling (then hide the misread one). Both go through
-// the ordinary endpoints (PUT /api/words/{id}/hidden, POST /api/words/{id}/duplicate), so they keep
-// their rules and their record of who changed what. The state is in the URL (?letter=&page=...), so
-// back/forward and refresh keep the place.
+// duplicate a misread word under its correct spelling (then hide the misread one), and take words for
+// themselves (Assigned to; their Word queue page lists them). All go through the ordinary endpoints
+// (PUT /api/words/{id}/hidden, POST /api/words/{id}/duplicate, POST /api/words/{id}/assign|release),
+// so they keep their rules and their record of who changed what. The state is in the URL
+// (?letter=&page=...), so back/forward and refresh keep the place.
 const el = id => document.getElementById(id);
 // Keep in sync with ROLE_RANK in api/auth.py and frontend/app.js.
 const ROLE_RANK = {viewer: 1, editor: 2, chief_editor: 3, admin: 4};
@@ -11,6 +12,10 @@ const SAMPLES_SHOWN = 2;   // sample sentences shown before "more"
 // The word card's icons (frontend/app.js), so hide and duplicate look the same on both pages.
 const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>';
 const EYE_OFF_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.9 10.9 0 0 1 12 19c-7 0-11-7-11-7a19.8 19.8 0 0 1 5.06-5.94"/><path d="M9.9 4.24A10.9 10.9 0 0 1 12 5c7 0 11 7 11 7a19.9 19.9 0 0 1-3.17 4.19"/><path d="M14.12 14.12a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+// Assign to me / Unassign (Assigned to): a person with a plus or a minus.
+const PERSON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21v-1a7 7 0 0 1 14 0v1"/>';
+const ASSIGN_ICON = PERSON + '<path d="M19 8v6M16 11h6"/></svg>';
+const UNASSIGN_ICON = PERSON + '<path d="M16 11h6"/></svg>';
 const DUPLICATE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/><path d="M14.5 11.5v6M11.5 14.5h6"/></svg>';
 
 let me = null;
@@ -27,6 +32,13 @@ const fmt = n => Number(n).toLocaleString();
 function escapeHtml(s){
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+
+// Homographs (words sharing a spelling): the number as a superscript (जय²). The
+// server sends `homograph` only when two or more words of that spelling are visible.
+const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+const homographSup = h => h ? `<sup class="homograph">${h}</sup>` : '';
+const headwordHtml = (word, h) => escapeHtml(word) + homographSup(h);
+const headwordText = (word, h) => word + (h ? String(h).replace(/\d/g, d => SUP_DIGITS[d]) : '');
 
 function formatWhen(iso){
   const d = iso ? new Date(iso) : null;
@@ -226,6 +238,35 @@ function dupButton(w){
     ${!canEdit || !w.occ_count ? 'disabled' : ''}>${DUPLICATE_ICON}</button>`;
 }
 
+// Assigned to (the word queue): who is working on the word, or a button to take it. A completed
+// word shows who did it, as a record. The editor (or an admin) can unassign a word they are editing.
+function assignCell(w){
+  const a = w.assignment;
+  const isOpen = a && (a.status === 'editing' || a.status === 'review');
+  const isAdmin = me && (ROLE_RANK[me.role] || 0) >= ROLE_RANK.admin;
+  if (isOpen){
+    const mine = me && a.editor_id === me.id;
+    const stage = a.status === 'review' ? `in review${a.reviewer_name ? ' · ' + a.reviewer_name : ''}` : 'editing';
+    const title = `Assigned to ${a.editor_name} on ${formatWhen(a.assigned_at)}`
+      + (a.status === 'review' ? `; sent for review on ${formatWhen(a.submitted_at)}` : '');
+    const canRelease = (mine && a.status === 'editing') || isAdmin;
+    return `<div class="wl-assignee${mine ? ' is-mine' : ''}" title="${escapeHtml(title)}">${mine ? 'You' : escapeHtml(a.editor_name)}</div>`
+      + `<div class="wl-stage wl-stage-${a.status}">${escapeHtml(stage)}</div>`
+      + (canRelease ? `<button type="button" class="eye-btn wl-assign-btn" data-release="${w.id}"
+          title="Give this word back, so someone else can take it">${UNASSIGN_ICON}<span>Unassign</span></button>` : '');
+  }
+  if (a && a.status === 'done' && w.is_complete){
+    return `<div class="wl-assignee wl-done" title="${escapeHtml(`Edited by ${a.editor_name}`
+      + (a.reviewer_name ? `, reviewed by ${a.reviewer_name}` : ''))}">✓ ${escapeHtml(a.editor_name)}</div>`;
+  }
+  const why = !canEdit ? 'Your role cannot take words'
+    : w.is_hidden ? 'A hidden word can\'t be assigned'
+    : w.is_complete ? 'This word is complete' : '';
+  if (why) return `<span class="muted" title="${escapeHtml(why)}">–</span>`;
+  return `<button type="button" class="eye-btn wl-assign-btn" data-assign="${w.id}"
+    title="Take this word: it goes to your Word queue (user menu)">${ASSIGN_ICON}<span>Assign to me</span></button>`;
+}
+
 // A word added by duplicate entry (not from the OCR): marked with ⤷ and what it was copied from.
 function copyMark(w){
   if (!w.added_by_copy) return '';
@@ -239,15 +280,16 @@ function copyNote(w){
 }
 
 function rowHtml(w){
-  const entryUrl = './?entry=' + encodeURIComponent(w.word);
+  const entryUrl = './?entry=' + encodeURIComponent(w.word) + (w.homograph ? `&id=${w.id}` : '');
   return `<tr data-id="${w.id}" class="${w.is_hidden ? 'is-hidden' : ''}">
     <td class="wl-word-cell">${copyMark(w)}<a class="wl-word" href="${entryUrl}" target="_blank" rel="noopener"
-         title="Open in the dictionary (new tab)">${escapeHtml(w.word)}</a>
+         title="Open in the dictionary (new tab)">${headwordHtml(w.word, w.homograph)}</a>
       ${w.iast ? `<div class="wl-iast">${escapeHtml(w.iast)}</div>` : ''}${copyNote(w)}
       ${w.is_complete ? '<span class="wl-badge" title="Marked complete by a chief editor">complete</span>' : ''}</td>
     <td class="wl-num">${fmt(w.occ_count)}</td>
     <td class="wl-samples-cell">${samplesCell(w)}</td>
     <td class="wl-conf-cell">${confidenceCell(w)}</td>
+    <td class="wl-assign-cell">${assignCell(w)}</td>
     <td class="wl-include-cell">${hideButton(w)}</td>
     <td class="wl-dup-cell">${dupButton(w)}</td>
   </tr>`;
@@ -268,7 +310,7 @@ function renderTable(keepScroll){
       : '<th title="AI confidence (0-100) that the word is genuine">Confidence</th>';
     el('wlTableWrap').innerHTML = `<table class="wl-table">
       <thead><tr><th>Word</th><th class="wl-num">Occurrences</th><th>Sample sentences</th>${confHead}
-        <th class="wl-icon-head">Hide</th><th class="wl-icon-head">Duplicate</th></tr></thead>
+        <th title="Who is working on the word (the word queue)">Assigned to</th><th class="wl-icon-head">Hide</th><th class="wl-icon-head">Duplicate</th></tr></thead>
       <tbody>${d.items.map(rowHtml).join('')}</tbody></table>`;
   }
   renderPagers();
@@ -323,7 +365,29 @@ el('wlTableWrap').addEventListener('click', e => {
   if (hide && !hide.disabled) return toggleHidden(+hide.dataset.hide, hide);
   const dup = e.target.closest('[data-dup]');
   if (dup && !dup.disabled) return openDuplicate(+dup.dataset.dup);
+  const take = e.target.closest('[data-assign], [data-release]');
+  if (take && !take.disabled) return changeAssignment(take);
 });
+
+// ---------------------------------------------------------------- assigned to (word queue)
+async function changeAssignment(btn){
+  const id = +(btn.dataset.assign || btn.dataset.release);
+  const w = findItem(id);
+  if (!w) return;
+  const taking = 'assign' in btn.dataset;
+  btn.disabled = true;
+  try {
+    await api(`/api/words/${id}/${taking ? 'assign' : 'release'}`, 'POST');
+    w.assignment = taking ? {status: 'editing', editor_id: me.id, editor_name: me.display_name,
+                             reviewer_name: null, assigned_at: new Date().toISOString(), submitted_at: null} : null;
+    updateRow(id);
+  } catch(err){
+    if (err instanceof AuthError) return;
+    btn.disabled = false;
+    flash(`Could not ${taking ? 'assign' : 'unassign'} ${escapeHtml(w.word)}: ${escapeHtml(err.message)}`, true);
+    loadPage(true);   // someone else may have taken it meanwhile
+  }
+}
 
 // ---------------------------------------------------------------- controls
 // Starts with: lists the words beginning with what is typed (after a short pause). Emptying it goes
@@ -371,6 +435,8 @@ async function toggleHidden(id, btn){
     const r = await api(`/api/words/${id}/hidden`, 'PUT', {hidden: !w.is_hidden});
     Object.assign(w, {is_hidden: r.is_hidden, hidden_changed_at: r.hidden_changed_at,
                       hidden_changed_by_name: r.hidden_changed_by_name});
+    // Hiding releases the word's open assignment (api/words.py _set_hidden).
+    if (r.is_hidden && w.assignment && ['editing', 'review'].includes(w.assignment.status)) w.assignment = null;
     updateRow(id);
     adjustHiddenCount(w.word, r.is_hidden ? 1 : -1);
   } catch(err){
@@ -418,6 +484,10 @@ function openDuplicate(id){
     ? `<span class="muted">${escapeHtml(w.word)} is complete, so it can't be hidden</span>`
     : `Hide <span class="dup-word">${escapeHtml(w.word)}</span> (Mis-OCR'd word)?`;
   dupInput.value = w.word;
+  dupMerge.checked = false;
+  dupMergeRow.hidden = true;
+  dupTarget.hidden = true;
+  dupTarget.innerHTML = '';
   dupPlan = null;
   dupSaveBtn.disabled = true;
   dupPreviewEl.className = 'dup-preview';
@@ -425,6 +495,7 @@ function openDuplicate(id){
   dupOverlay.hidden = false;
   dupInput.focus();
   dupInput.select();
+  refreshDuplicatePreview();   // the word's own spelling is a valid choice too (a separate homograph)
 }
 
 function closeDuplicate(){
@@ -442,17 +513,16 @@ async function refreshDuplicatePreview(){
   dupSaveBtn.disabled = true;
   if (!dupSource) return;
   try {
-    const plan = await api(`/api/words/${dupSource.id}/duplicate-preview?word=${encodeURIComponent(text)}`);
+    const {merge, target_id} = dupChoice();
+    const plan = await api(`/api/words/${dupSource.id}/duplicate-preview?word=${encodeURIComponent(text)}`
+      + `&merge=${merge}` + (target_id ? `&target_id=${target_id}` : ''));
     if (seq !== dupSeq) return;
     dupPlan = plan;
     const head = plan.word
       ? `<span class="dup-word">${escapeHtml(plan.word)}</span>${plan.iast ? ` <i>${escapeHtml(plan.iast)}</i>` : ''}`
         + (plan.word !== text ? ' <span class="dup-converted">(converted from IAST)</span>' : '') : '';
-    const n = k => `${fmt(k)} occurrence${k === 1 ? '' : 's'}`;
-    const body = plan.problem ? escapeHtml(plan.problem)
-      : !plan.exists ? `New word: ${n(plan.to_add)} will be copied to it.`
-      : `Already in the dictionary (${n(plan.target_occurrence_count)}): ${n(plan.to_add)} will be added`
-        + (plan.already_there ? `, ${fmt(plan.already_there)} already there.` : '.');
+    renderMergeChoice(plan);
+    const body = duplicateSummary(plan);
     dupPreviewEl.className = 'dup-preview' + (plan.problem ? ' is-problem' : '');
     dupPreviewEl.innerHTML = (head ? head + '<br>' : '') + body;
     dupSaveBtn.disabled = !!plan.problem;
@@ -463,6 +533,56 @@ async function refreshDuplicatePreview(){
   }
 }
 
+// ---- merge choice (as on the word card, frontend/app.js): "Merge into the existing <word>",
+// unticked by default; when the spelling has several words, which one.
+const dupMergeRow = el('dupMergeRow'), dupMerge = el('dupMerge'), dupTarget = el('dupTarget');
+
+function dupChoice(){
+  const merge = !dupMergeRow.hidden && !dupMerge.disabled && dupMerge.checked;
+  return {merge, target_id: merge && !dupTarget.hidden && dupTarget.value ? Number(dupTarget.value) : null};
+}
+
+function renderMergeChoice(p){
+  const candidates = (p.existing || []).filter(e => e.id !== dupSource.id);
+  // Shown whenever the spelling exists. Disabled when the only word with it is this word itself
+  // (keeping its spelling): merging it into itself would do nothing.
+  dupMergeRow.hidden = !(p.existing || []).length;
+  dupMerge.disabled = !candidates.length;
+  if (!candidates.length) dupMerge.checked = false;
+  const word = `<span class="dup-word">${escapeHtml(p.word || '')}</span>`;
+  el('dupMergeLabel').innerHTML = !candidates.length
+    ? `Merge into the existing ${word} <span class="dup-merge-note">(nothing to merge into: this is the only ${word})</span>`
+    : `Merge into the existing ${word}` + (candidates.length > 1 ? ` (${candidates.length} words have this spelling)` : '');
+  dupMergeRow.title = candidates.length ? '' : 'This word is the only one with this spelling, so it can only be duplicated as a separate word';
+  const several = dupMerge.checked && candidates.length > 1;
+  if (several){
+    const keep = dupTarget.value;
+    dupTarget.innerHTML = '<option value="">Choose which one…</option>' + candidates.map(e =>
+      `<option value="${e.id}">${escapeHtml(headwordText(p.word, e.homograph))}${e.is_hidden ? ' (hidden)' : ''}`
+      + ` · ${fmt(e.occ_count)} occurrence${e.occ_count === 1 ? '' : 's'}`
+      + (e.first_meaning ? ` · ${escapeHtml(e.first_meaning)}` : '') + '</option>').join('');
+    if (candidates.some(e => String(e.id) === keep)) dupTarget.value = keep;
+  }
+  dupTarget.hidden = !several;
+}
+
+function duplicateSummary(p){
+  const n = k => `${fmt(k)} occurrence${k === 1 ? '' : 's'}`;
+  if (p.problem) return escapeHtml(p.problem);
+  if (!p.merge){
+    return p.exists
+      ? `A separate word <span class="dup-word">${headwordHtml(p.word, p.new_homograph)}</span> will be made `
+        + `(tick the box to merge into the existing one instead): ${n(p.to_add)} will be copied to it.`
+      : `New word: ${n(p.to_add)} will be copied to it.`;
+  }
+  return `Merging into <span class="dup-word">${headwordHtml(p.word, p.target_homograph)}</span> `
+    + `(${n(p.target_occurrence_count)}): ${n(p.to_add)} will be added`
+    + (p.already_there ? `, ${fmt(p.already_there)} already there.` : '.');
+}
+
+dupMerge.addEventListener('change', () => { clearTimeout(dupTimer); refreshDuplicatePreview(); });
+dupTarget.addEventListener('change', () => { clearTimeout(dupTimer); refreshDuplicatePreview(); });
+
 async function saveDuplicate(){
   if (!dupSource || !dupPlan || dupPlan.problem) return;
   const src = dupSource;
@@ -470,7 +590,7 @@ async function saveDuplicate(){
   dupSaveBtn.disabled = true;
   let r;
   try {
-    r = await api(`/api/words/${src.id}/duplicate`, 'POST', {word: dupInput.value});
+    r = await api(`/api/words/${src.id}/duplicate`, 'POST', {word: dupInput.value, ...dupChoice()});
   } catch(err){
     if (err instanceof AuthError) return;
     dupPreviewEl.className = 'dup-preview is-problem';
@@ -480,8 +600,8 @@ async function saveDuplicate(){
   closeDuplicate();
   const occ = k => `${fmt(k)} occurrence${k === 1 ? '' : 's'}`;
   let msg = r.created
-    ? `Created <b class="dup-word">${escapeHtml(r.word)}</b> with ${occ(r.added)} copied from ${escapeHtml(src.word)}`
-    : `Added ${occ(r.added)} of ${escapeHtml(src.word)} to <b class="dup-word">${escapeHtml(r.word)}</b>`
+    ? `Created <b class="dup-word">${headwordHtml(r.word, r.homograph)}</b> with ${occ(r.added)} copied from ${escapeHtml(src.word)}`
+    : `Added ${occ(r.added)} of ${escapeHtml(src.word)} to <b class="dup-word">${headwordHtml(r.word, r.homograph)}</b>`
       + (r.already_there ? ` (${fmt(r.already_there)} already there)` : '');
   let isError = false;
   if (hideAfter){
@@ -496,7 +616,7 @@ async function saveDuplicate(){
       isError = true;
     }
   }
-  msg += `. <button type="button" class="wl-link" data-locate="${r.id}">Show ${escapeHtml(r.word)} in the list</button>`;
+  msg += `. <button type="button" class="wl-link" data-locate="${r.id}">Show ${headwordHtml(r.word, r.homograph)} in the list</button>`;
   if (r.created){
     const x = letterEntry(r.word);
     if (x) x.count += 1;
@@ -566,9 +686,16 @@ function handleLiveEvent(ev){
       updateRow(ev.id);
     }
     if (byOther) refreshLettersSoon();
+    // Hiding or unhiding a word renumbers the other words of its spelling (homographs).
+    if (data && data.items.some(x => x.word === ev.word && x.id !== ev.id)) loadPage(true);
   } else if (ev.kind === 'word_complete'){
     const w = findItem(ev.id);
     if (w){ w.is_complete = ev.is_complete; updateRow(ev.id); }
+  } else if (ev.kind === 'word_assignment'){
+    if (byOther && findItem(ev.word_id)) loadPage(true);   // taken, released, sent for review or done
+  } else if (ev.kind === 'word_iast'){
+    const w = findItem(ev.id);
+    if (w){ w.iast = ev.iast; updateRow(ev.id); }
   } else if (ev.kind === 'word_duplicated' && ev.created && byOther){
     refreshLettersSoon();
     const x = letterEntry(ev.word);
@@ -583,17 +710,29 @@ el('wlFlash').addEventListener('click', e => {
   if (e.target.closest('[data-refresh]')){ flash(''); loadPage(true); }
 });
 
+let liveEvents = null;
+let liveConnectedOnce = false;
+
 function startLiveUpdates(){
   const es = new EventSource('/api/events');
-  let connectedOnce = false;
+  liveEvents = es;
   es.addEventListener('open', () => {
-    if (connectedOnce){ refreshLettersSoon(); loadPage(true); }   // changes may have been missed
-    connectedOnce = true;
+    if (liveConnectedOnce){ refreshLettersSoon(); loadPage(true); }   // changes may have been missed
+    liveConnectedOnce = true;
   });
   es.addEventListener('message', e => {
     try { handleLiveEvent(JSON.parse(e.data)); } catch(err){ /* ignore a malformed event */ }
   });
 }
+
+// Browsers allow only about 6 open connections to one server (over HTTP), and each tab's event
+// stream holds one for as long as the tab is open, so with several tabs every further request
+// would hang. A hidden tab therefore closes its stream, and reopens it (catching up) when shown.
+document.addEventListener('visibilitychange', () => {
+  if (!me) return;
+  if (document.hidden){ if (liveEvents){ liveEvents.close(); liveEvents = null; } }
+  else if (!liveEvents) startLiveUpdates();
+});
 
 // ---------------------------------------------------------------- start
 async function start(){

@@ -1,7 +1,8 @@
 // Demo backend for GitHub Pages (built by build_demo.py): answers the frontend's /api/... calls in the
 // browser, so the unchanged frontend runs without a server. It mirrors the rules and responses of api/*.py
-// (roles, the 409 conflicts, optimistic concurrency, duplicate entry, the word list, users, progress,
-// export) on a small sample (demo/data.json). Changes are saved in this browser's localStorage and are
+// (roles, the 409 conflicts, optimistic concurrency, rich text, meanings and cross-references, homographs
+// and duplicate entry, the dictionary entry and Word exports, the word list, the word queue, users and
+// progress) on a small sample (demo/data.json). Changes are saved in this browser's localStorage and are
 // pushed to the app's other open tabs, as the real server's /api/events does.
 (() => {
 'use strict';
@@ -117,14 +118,16 @@ function build(){
   const raw = store.get(STATE_KEY);
   state = null;
   try { state = raw && JSON.parse(raw); } catch(e){}
-  if (!state || state.version !== seed.built_at) state = {version: seed.built_at, rows: {users: {}, words: {}, occurrences: {}}};
+  if (!state || state.version !== seed.built_at) state = {version: seed.built_at, rows: {}};
+  for (const t of ['users', 'words', 'occurrences', 'assignments']) state.rows[t] = state.rows[t] || {};
   loadedRev = store.get(REV_KEY);
 
   const shift = Date.now() - Date.parse(seed.built_at);
   const users = seed.users.map(u => ({...u}));
   const words = fromTable(seed.words);
   const occs = fromTable(seed.occurrences);
-  shiftTimes(users, shift); shiftTimes(words, shift); shiftTimes(occs, shift);
+  const assignments = fromTable(seed.assignments);
+  shiftTimes(users, shift); shiftTimes(words, shift); shiftTimes(occs, shift); shiftTimes(assignments, shift);
 
   const merge = (rows, changed) => {
     const m = new Map(rows.map(r => [r.id, r]));
@@ -135,6 +138,7 @@ function build(){
     users: merge(users, state.rows.users),
     words: merge(words, state.rows.words),
     occs: merge(occs, state.rows.occurrences),
+    assignments: merge(assignments, state.rows.assignments),
     books: new Map(fromTable(seed.books).map(b => [b.id, b])),
     lines: new Map(fromTable(seed.lines).map(l => [l.id, l])),
     reviews: new Map(Object.entries(seed.reviews)),
@@ -152,9 +156,13 @@ function build(){
 
 // Indexes that change when words or occurrences are added.
 function reindex(){
-  db.sorted = [...db.words.values()].sort((a, b) => cmp(a.word, b.word));
+  db.sorted = [...db.words.values()].sort(wordOrder);
   db.pos = new Map(db.sorted.map((w, i) => [w.id, i]));
-  db.byText = new Map(db.sorted.map(w => [w.word, w]));
+  db.bySpelling = new Map();   // spelling -> its words (homographs) in creation (id) order
+  for (const w of db.sorted){
+    if (!db.bySpelling.has(w.word)) db.bySpelling.set(w.word, []);
+    db.bySpelling.get(w.word).push(w);
+  }
   db.byWord = new Map();
   for (const o of db.occs.values()){
     if (!db.byWord.has(o.word_id)) db.byWord.set(o.word_id, []);
@@ -163,9 +171,21 @@ function reindex(){
   db.nextOcc = Math.max(...db.occs.keys()) + 1;
   db.nextWord = Math.max(...db.words.keys()) + 1;
   db.nextUser = Math.max(...db.users.keys()) + 1;
+  db.nextAssignment = Math.max(0, ...db.assignments.keys()) + 1;
 }
 
 const cmp = (a, b) => a < b ? -1 : a > b ? 1 : 0;   // code-point order, as the server's ORDER BY word (nearly)
+const wordOrder = (a, b) => cmp(a.word, b.word) || a.id - b.id;   // ORDER BY word, id
+
+// The homograph number (wordlist.py HOMOGRAPH_SQL): the word's place in creation order among the
+// visible words of its spelling, only when two or more are visible; null for a hidden word.
+function homographOf(w){
+  if (w.is_hidden) return null;
+  const vis = (db.bySpelling.get(w.word) || []).filter(x => !x.is_hidden);
+  return vis.length > 1 ? vis.filter(x => x.id <= w.id).length : null;
+}
+const SUPERSCRIPT = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+const headwordText = (word, h) => word + (h ? String(h).replace(/\d/g, d => SUPERSCRIPT[d]) : '');
 
 // Saves the given rows (changed or new) and tells the other tabs.
 function save(table, ...rows){
@@ -204,6 +224,49 @@ const nowIso = () => new Date().toISOString();
 const userName = id => (id != null && db.users.get(id)?.display_name) || null;
 const normalize = t => (t || '').split(/\s+/).filter(Boolean).join(' ') || null;
 
+// ---------------------------------------------------------------- rich text (api/richtext.py)
+// Bold/italic only, as HTML with <b>/<i> and escaped text; the same cleaning as app.js richClean.
+const escText = t => String(t ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+const collapse = s => s.replace(/ /g, ' ').split(/\s+/).filter(Boolean).join(' ');
+function collapseRich(s){
+  s = collapse(s);
+  for (;;){
+    const t = collapse(s.replace(/<b><\/b>|<i><\/i>/g, '').replace(/<(b|i)> /g, ' <$1>').replace(/ <\/(b|i)>/g, '</$1> '));
+    if (t === s) return s;
+    s = t;
+  }
+}
+function sanitize(html){
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html || '';
+  const out = [], open = [];
+  const TAGS = {B: 'b', STRONG: 'b', I: 'i', EM: 'i'}, BREAKS = new Set(['BR', 'DIV', 'P', 'LI', 'TR', 'TD']);
+  (function walk(node){
+    for (const n of node.childNodes){
+      if (n.nodeType === Node.TEXT_NODE){ out.push(escText(n.nodeValue)); continue; }
+      if (n.nodeType !== Node.ELEMENT_NODE || n.tagName === 'SCRIPT' || n.tagName === 'STYLE') continue;
+      const t = TAGS[n.tagName];
+      if (t && !open.includes(t)){
+        open.push(t); out.push(`<${t}>`); walk(n); out.push(`</${t}>`); open.pop();
+      } else {
+        if (BREAKS.has(n.tagName)) out.push(' ');
+        walk(n);
+        if (BREAKS.has(n.tagName)) out.push(' ');
+      }
+    }
+  })(tpl.content);
+  const s = collapseRich(out.join(''));
+  return plain(s) ? s : null;
+}
+// The text without markup.
+function plain(rich){
+  if (!rich) return '';
+  const tpl = document.createElement('template');
+  tpl.innerHTML = rich;
+  return collapse(tpl.content.textContent);
+}
+const escapePlain = t => t ? collapseRich(escText(t)) : t;   // plain text (an OCR line) in the rich-text form
+
 function currentUser(){
   const u = db.users.get(getSession());
   if (!u || !u.is_active){ setSession(null); throw new HttpError(401, 'Not logged in'); }
@@ -223,9 +286,12 @@ function getWord(id){
 }
 
 function wordRow(w){
-  return {id: w.id, word: w.word, iast: w.iast, derivedfrom_iast: w.derivedfrom_iast, is_hidden: w.is_hidden,
+  return {id: w.id, word: w.word, iast: w.iast, derivedfrom_iast: w.derivedfrom_iast,
+    alternative_forms: w.alternative_forms ?? null, grammar: w.grammar ?? null, is_hidden: w.is_hidden,
     hidden_changed_at: w.hidden_changed_at, hidden_changed_by_name: userName(w.hidden_changed_by),
-    is_complete: w.is_complete, completed_at: w.completed_at, completed_by_name: userName(w.completed_by)};
+    is_complete: w.is_complete, completed_at: w.completed_at, completed_by_name: userName(w.completed_by),
+    iast_edited_at: w.iast_edited_at ?? null, iast_edited_by_name: userName(w.iast_edited_by),
+    homograph: homographOf(w)};
 }
 
 function wordDetail(w){
@@ -233,7 +299,31 @@ function wordDetail(w){
   let hidden = 0;
   for (const x of db.words.values()) if (x.is_hidden) hidden++;
   return {...wordRow(w), hidden_total: hidden, prev_id: db.sorted[i - 1]?.id ?? null,
-    next_id: db.sorted[i + 1]?.id ?? null, total: db.words.size};
+    next_id: db.sorted[i + 1]?.id ?? null, total: db.words.size, meanings: meaningsOf(w)};
+}
+
+// A word's numbered meanings (api/words.py _meanings). Kept on the word row as
+// [{id, meaning, crossrefs: [{id, crossref}]}], so they are saved with it; meaning ids are unique
+// across words (occurrences point to them), and so are cross-reference ids.
+function meaningsOf(w){
+  return (w.meanings || []).map((m, i) => ({id: m.id, meaning: m.meaning, number: i + 1,
+    occ_count: occsOf(w.id).filter(o => o.meaning_id === m.id).length,
+    crossrefs: (m.crossrefs || []).map(x => ({id: x.id, crossref: x.crossref}))}));
+}
+function nextCrossrefId(){
+  let max = 0;
+  for (const w of db.words.values()) for (const m of w.meanings || []) for (const x of m.crossrefs || []) max = Math.max(max, x.id);
+  return max + 1;
+}
+function nextMeaningId(){
+  let max = 0;
+  for (const w of db.words.values()) for (const m of w.meanings || []) max = Math.max(max, m.id);
+  return max + 1;
+}
+function meaningWord(id){
+  id = Number(id);
+  for (const w of db.words.values()) if ((w.meanings || []).some(m => m.id === id)) return w;
+  throw new HttpError(404, 'This meaning no longer exists');
 }
 
 const occsOf = wordId => db.byWord.get(wordId) || [];
@@ -250,13 +340,17 @@ function entriesOf(o){
     citation_style: distinct('citation_style')};
 }
 
-function occOrderKey(o){
+// Filled in by an editor (api/words.py OCC_FILLED).
+const isFilled = o => o.context != null || o.meaning_id != null || o.specification != null;
+
+// OCC_ORDER; with filledFirst, OCC_LIST_ORDER (the word card's list: filled-in visible ones first).
+function occOrderKey(o, filledFirst){
   const b = db.books.get(o.book_id), l = db.lines.get(o.line_id);
-  return [o.is_hidden ? 1 : 0, b.sort_order ?? Infinity, b.is_fallback ? 1 : 0, b.pdf_name, o.page_number,
+  return [o.is_hidden ? 1 : 0, filledFirst && !isFilled(o) ? 1 : 0, b.sort_order ?? Infinity, b.is_fallback ? 1 : 0, b.pdf_name, o.page_number,
     l.line_number, o.word_number_in_line];
 }
-function sortOccs(list){
-  const keyed = list.map(o => [occOrderKey(o), o]);
+function sortOccs(list, filledFirst = false){
+  const keyed = list.map(o => [occOrderKey(o, filledFirst), o]);
   keyed.sort((a, b) => {
     for (let i = 0; i < a[0].length; i++){ const c = cmp(a[0][i], b[0][i]); if (c) return c; }
     return 0;
@@ -269,7 +363,7 @@ const box = (r, angle) => r.x_min == null ? null
   : {x_min: r.x_min, y_min: r.y_min, x_max: r.x_max, y_max: r.y_max, angle: angle || 0};
 
 function entryJson(o){
-  return {context: o.context, grammar: o.grammar, meaning: o.meaning, specification: o.specification,
+  return {context: o.context, meaning_id: o.meaning_id ?? null, specification: o.specification,
     edited_at: o.edited_at, edited_by_name: userName(o.edited_by), is_locked: o.is_locked,
     locked_at: o.locked_at, locked_by_name: userName(o.locked_by)};
 }
@@ -374,8 +468,8 @@ route('GET', '/api/words', ({q: params}) => {
   const all = db.sorted.filter(test);
   const capped = !!q && all.length > COUNT_CAP;
   return {total: capped ? COUNT_CAP : all.length, total_capped: capped, prefix_only: prefixOnly,
-    items: all.slice(offset, offset + limit).map(w => ({id: w.id, word: w.word, iast: w.iast,
-      is_hidden: w.is_hidden, is_complete: w.is_complete}))};
+    items: all.slice(offset, offset + limit).map(w => ({id: w.id, word: w.word, homograph: homographOf(w),
+      iast: w.iast, is_hidden: w.is_hidden, is_complete: w.is_complete}))};
 });
 
 route('GET', '/api/words/first', () => {
@@ -386,7 +480,8 @@ route('GET', '/api/words/first', () => {
 
 route('GET', '/api/words/lookup', ({q}) => {
   currentUser();
-  const w = db.byText.get(q.get('word') || '');
+  // With homographs, the first visible one (links to the others carry their id as well).
+  const w = [...(db.bySpelling.get(q.get('word') || '') || [])].sort((a, b) => a.is_hidden - b.is_hidden || a.id - b.id)[0];
   if (!w) throw new HttpError(404, 'Word not found');
   return wordDetail(w);
 });
@@ -398,16 +493,25 @@ route('GET', '/api/words/(\\d+)/occurrences', ({m, q}) => {
   const w = getWord(m[1]);
   const pageSize = Math.min(200, Math.max(1, Number(q.get('page_size') || 50)));
   const list = occsOf(w.id);
-  const counts = {total: list.length, hidden: 0, unlocked: 0, missing: 0};
+  const counts = {total: list.length, hidden: 0, locked: 0, unlocked: 0};
   for (const o of list){
+    if (o.is_locked) counts.locked++;
     if (o.is_hidden){ counts.hidden++; continue; }
     if (!o.is_locked) counts.unlocked++;
-    if (o.grammar == null || o.meaning == null || o.specification == null) counts.missing++;
   }
-  const pages = Math.max(1, Math.ceil(counts.total / pageSize));
+  // Locked occurrences are listed separately, above (the route below).
+  const open = list.filter(o => !o.is_locked);
+  const pages = Math.max(1, Math.ceil(open.length / pageSize));
   const page = Math.min(Math.max(1, Number(q.get('page') || 1)), pages);
-  const items = sortOccs(list).slice((page - 1) * pageSize, page * pageSize).map(occJson);
-  return {...counts, visible: counts.total - counts.hidden, page, pages, page_size: pageSize, items};
+  const items = sortOccs(open, true).slice((page - 1) * pageSize, page * pageSize).map(occJson);
+  return {...counts, visible: counts.total - counts.hidden, listed: open.length, page, pages, page_size: pageSize, items};
+});
+
+route('GET', '/api/words/(\\d+)/occurrences/locked', ({m}) => {
+  currentUser();
+  const w = getWord(m[1]);
+  const locked = sortOccs(occsOf(w.id).filter(o => o.is_locked));
+  return {total: locked.length, items: locked.slice(0, 1000).map(occJson)};
 });
 
 function setHidden(kind, row, hidden, user){
@@ -417,10 +521,21 @@ function setHidden(kind, row, hidden, user){
     const w = db.words.get(row.word_id);
     if (w.is_hidden || w.is_complete) throw new HttpError(409, 'Occurrences of a hidden or completed word cannot be changed');
   }
+  // Hiding an occurrence deletes what editors filled in (as api/words.py _set_hidden).
+  const cleared = kind === 'occurrence' && hidden ? (row.meaning_id ?? null) : null;
+  if (kind === 'occurrence' && hidden){
+    Object.assign(row, {context: null, meaning_id: null, specification: null, edited_by: null, edited_at: null,
+      is_locked: false, locked_by: null, locked_at: null});
+  }
   Object.assign(row, {is_hidden: hidden, hidden_changed_by: user.id, hidden_changed_at: nowIso()});
   save(kind === 'word' ? 'words' : 'occurrences', row);
+  // The word queue: nobody works on a hidden word, so its open assignment is released.
+  const released = kind === 'word' && hidden && closeAssignment(row.id, 'released', user);
+  if (released) publish({kind: 'word_assignment', word_id: row.id, by_id: user.id});
   const result = {id: row.id, word_id: kind === 'word' ? row.id : row.word_id, is_hidden: hidden,
     hidden_changed_at: row.hidden_changed_at, hidden_changed_by_name: user.display_name};
+  if (kind === 'word') result.word = row.word;   // hiding renumbers its homographs on other pages
+  if (kind === 'occurrence') result.cleared_meaning_id = cleared;
   publish({kind, ...result, by_id: user.id});
   return result;
 }
@@ -447,8 +562,8 @@ function editConflict(o){
 }
 const editable = o => { const w = db.words.get(o.word_id); return !o.is_hidden && !w.is_hidden && !w.is_complete; };
 const entryState = o => ({id: o.id, word_id: o.word_id, ...entryJson(o)});
-const ENTRY_FIELDS = ['context', 'grammar', 'meaning', 'specification'];
-const MAX_LEN = {context: 20000, grammar: 200, meaning: 5000, specification: 500};
+const ENTRY_FIELDS = ['context', 'specification'];
+const MAX_LEN = {context: 20000, specification: 500};
 
 function getOcc(id){
   const o = db.occs.get(Number(id));
@@ -467,9 +582,16 @@ route('PUT', '/api/occurrences/(\\d+)/entry', ({m, body}) => {
   const sameStamp = (o.edited_at ?? null) === expected
     || (o.edited_at && expected && Date.parse(o.edited_at) === Date.parse(expected));
   if (o.is_locked || !sameStamp || !editable(o)) editConflict(o);
-  const next = Object.fromEntries(ENTRY_FIELDS.map(k => [k, normalize(body[k])]));
-  if (o.context == null && next.context === normalize(db.lines.get(o.line_id).text)) next.context = null;
-  if (ENTRY_FIELDS.every(k => next[k] === normalize(o[k]))) return {...entryState(o), changed: false};
+  // Context and specification are rich text (bold/italic).
+  const next = Object.fromEntries(ENTRY_FIELDS.map(k => [k, sanitize(body[k])]));
+  if (o.context == null && next.context === escapePlain(normalize(db.lines.get(o.line_id).text))) next.context = null;
+  next.meaning_id = body.meaning_id ?? null;
+  if (next.meaning_id != null && !(db.words.get(o.word_id).meanings || []).some(x => x.id === next.meaning_id)){
+    throw new HttpError(409, "That meaning is not one of this word's meanings (it may have been deleted)");
+  }
+  if (next.meaning_id === (o.meaning_id ?? null) && ENTRY_FIELDS.every(k => next[k] === sanitize(o[k]))){
+    return {...entryState(o), changed: false};
+  }
   Object.assign(o, next, {edited_by: user.id, edited_at: nowIso()});
   save('occurrences', o);
   publish({kind: 'occurrence_entry', action: 'edit', ...entryState(o), by_id: user.id});
@@ -481,27 +603,141 @@ route('PUT', '/api/occurrences/(\\d+)/lock', ({m, body}) => {
   const o = getOcc(m[1]);
   if (!editable(o)) editConflict(o);
   const locked = !!body.locked;
+  if (locked){   // locking needs a meaning chosen and a specification (as api/words.py)
+    const missing = [o.meaning_id == null && 'a meaning', o.specification == null && 'a specification'].filter(Boolean);
+    if (missing.length) throw new HttpError(409, `This occurrence needs ${missing.join(' and ')} before it can be locked`);
+  }
   Object.assign(o, {is_locked: locked, locked_by: user.id, locked_at: nowIso(),
-    context: o.context ?? (locked ? db.lines.get(o.line_id).text : null)});
+    context: o.context ?? (locked ? escText(db.lines.get(o.line_id).text) : null)});   // the rich-text form
   save('occurrences', o);
   publish({kind: 'occurrence_entry', action: 'lock', ...entryState(o), by_id: user.id});
   return {...entryState(o), changed: true};
 });
 
-route('PUT', '/api/words/(\\d+)/derived-from', ({m, body}) => {
+// ---------------------------------------------------------------- the word's numbered meanings
+function editableWord(w){
+  if (w.is_complete) throw new HttpError(409, 'This word is marked complete; reopen it to change its meanings');
+  if (w.is_hidden) throw new HttpError(409, 'This word is hidden; unhide it to change its meanings');
+}
+function meaningText(body){
+  const raw = String(body.meaning ?? '');
+  if (raw.length > 5000) throw new HttpError(422, 'meaning: at most 5000 characters');
+  const value = sanitize(raw);   // rich text (bold/italic)
+  if (value == null) throw new HttpError(422, 'Type the meaning');
+  return value;
+}
+function publishMeanings(w, user){
+  const result = {id: w.id, meanings: meaningsOf(w)};
+  publish({kind: 'word_meanings', ...result, by_name: user.display_name, by_id: user.id});
+  return result;
+}
+
+route('POST', '/api/words/(\\d+)/meanings', ({m, body}) => {
   const user = requireRole('editor');
   const w = getWord(m[1]);
-  const raw = String(body.derivedfrom_iast ?? '');
-  if (raw.length > 500) throw new HttpError(422, 'derivedfrom_iast: at most 500 characters');
+  const value = meaningText(body);
+  editableWord(w);
+  const id = nextMeaningId();
+  w.meanings = [...(w.meanings || []), {id, meaning: value, crossrefs: []}];
+  save('words', w);
+  return {...publishMeanings(w, user), added_id: id};
+});
+
+route('PUT', '/api/meanings/(\\d+)', ({m, body}) => {
+  const user = requireRole('editor');
+  const value = meaningText(body);
+  const w = meaningWord(m[1]);
+  editableWord(w);
+  const x = w.meanings.find(y => y.id === Number(m[1]));
+  if (x.meaning === value) return {id: w.id, meanings: meaningsOf(w), changed: false};
+  x.meaning = value;
+  save('words', w);
+  return {...publishMeanings(w, user), changed: true};
+});
+
+route('DELETE', '/api/meanings/(\\d+)', ({m}) => {
+  const user = requireRole('editor');
+  const w = meaningWord(m[1]);
+  editableWord(w);
+  const id = Number(m[1]);
+  const used = occsOf(w.id).filter(o => o.meaning_id === id).length;
+  if (used) throw new HttpError(409, `${used} occurrence(s) use this meaning; choose another meaning for them first`);
+  w.meanings = w.meanings.filter(y => y.id !== id);
+  save('words', w);
+  return publishMeanings(w, user);
+});
+
+// Cross-references of a meaning: optional free text, any number per meaning; same rights and freeze.
+route('POST', '/api/meanings/(\\d+)/crossrefs', ({m, body}) => {
+  const user = requireRole('editor');
+  const raw = String(body.crossref ?? '');
+  if (raw.length > 1000) throw new HttpError(422, 'crossref: at most 1000 characters');
+  const value = normalize(raw);
+  if (value == null) throw new HttpError(422, 'Type the cross-reference');
+  const w = meaningWord(m[1]);
+  editableWord(w);
+  const x = w.meanings.find(y => y.id === Number(m[1]));
+  x.crossrefs = [...(x.crossrefs || []), {id: nextCrossrefId(), crossref: value}];
+  save('words', w);
+  return publishMeanings(w, user);
+});
+
+route('DELETE', '/api/crossrefs/(\\d+)', ({m}) => {
+  const user = requireRole('editor');
+  const id = Number(m[1]);
+  let w = null, mean = null;
+  for (const x of db.words.values()){
+    mean = (x.meanings || []).find(y => (y.crossrefs || []).some(c => c.id === id));
+    if (mean){ w = x; break; }
+  }
+  if (!w) throw new HttpError(404, 'This cross-reference no longer exists');
+  editableWord(w);
+  mean.crossrefs = mean.crossrefs.filter(c => c.id !== id);
+  save('words', w);
+  return publishMeanings(w, user);
+});
+
+// Hand-written text fields of a word (api/words.py _set_word_text): path -> [column, event kind, max length].
+// The grammar is rich text (bold/italic); the others are plain text.
+const WORD_TEXT_FIELDS = {'derived-from': ['derivedfrom_iast', 'word_derived', 500],
+  'alternative-forms': ['alternative_forms', 'word_alternative_forms', 2000], 'grammar': ['grammar', 'word_grammar', 500]};
+const RICH_WORD_FIELDS = new Set(['grammar']);
+route('PUT', '/api/words/(\\d+)/(derived-from|alternative-forms|grammar)', ({m, body}) => {
+  const user = requireRole('editor');
+  const w = getWord(m[1]);
+  const [col, kind, max] = WORD_TEXT_FIELDS[m[2]];
+  const raw = String(body[col] ?? '');
+  if (raw.length > max) throw new HttpError(422, `${col}: at most ${max} characters`);
   if (w.is_complete) throw new HttpError(409, 'This word is marked complete; reopen it to change it');
   if (w.is_hidden) throw new HttpError(409, 'This word is hidden; unhide it to change it');
-  const value = normalize(raw);
-  const result = {id: w.id, derivedfrom_iast: value};
-  if (w.derivedfrom_iast === value) return {...result, changed: false};
-  w.derivedfrom_iast = value;
+  const value = RICH_WORD_FIELDS.has(col) ? sanitize(raw) : normalize(raw);
+  const result = {id: w.id, [col]: value};
+  if ((w[col] ?? null) === value) return {...result, changed: false};
+  w[col] = value;
   save('words', w);
-  publish({kind: 'word_derived', ...result, by_name: user.display_name, by_id: user.id});
+  publish({kind, ...result, by_name: user.display_name, by_id: user.id});
   return {...result, changed: true};
+});
+
+// The word's IAST, corrected by hand; empty (or the generated text) restores the generated IAST.
+route('PUT', '/api/words/(\\d+)/iast', ({m, body}) => {
+  const user = requireRole('editor');
+  const w = getWord(m[1]);
+  const raw = String(body.iast ?? '');
+  if (raw.length > 500) throw new HttpError(422, 'iast: at most 500 characters');
+  if (w.is_complete) throw new HttpError(409, 'This word is marked complete; reopen it to change it');
+  if (w.is_hidden) throw new HttpError(409, 'This word is hidden; unhide it to change it');
+  const generated = toIast(w.word);
+  let value = normalize(raw), edited = true;
+  if (value == null || value === generated){ value = generated; edited = false; }
+  const fields = () => ({id: w.id, iast: w.iast, iast_edited_at: w.iast_edited_at ?? null,
+                         iast_edited_by_name: userName(w.iast_edited_by)});
+  if (w.iast === value && (w.iast_edited_at != null) === edited) return {...fields(), changed: false};
+  Object.assign(w, {iast: value, iast_ascii: fold(value), iast_edited_by: edited ? user.id : null,
+                    iast_edited_at: edited ? new Date().toISOString() : null});
+  save('words', w);
+  publish({kind: 'word_iast', ...fields(), by_name: user.display_name, by_id: user.id});
+  return {...fields(), changed: true};
 });
 
 route('PUT', '/api/words/(\\d+)/complete', ({m, body}) => {
@@ -509,22 +745,38 @@ route('PUT', '/api/words/(\\d+)/complete', ({m, body}) => {
   const w = getWord(m[1]);
   const complete = !!body.complete;
   if (complete){
-    if (w.is_hidden) throw new HttpError(409, 'A hidden word cannot be completed; unhide it first');
-    const vis = occsOf(w.id).filter(o => !o.is_hidden);
-    const unlocked = vis.filter(o => !o.is_locked).length;
-    const missing = vis.filter(o => o.grammar == null || o.meaning == null || o.specification == null).length;
-    const problems = [];
-    if (w.derivedfrom_iast == null) problems.push('The derived-from IAST is empty');
-    if (unlocked) problems.push(`${unlocked} visible occurrence(s) are not locked`);
-    if (missing) problems.push(`${missing} visible occurrence(s) are missing grammar, meaning or specification`);
+    const problems = completionProblems(w);
+    if (problems[0] === HIDDEN_PROBLEM) throw new HttpError(409, 'A hidden word cannot be completed; unhide it first');
     if (problems.length) throw new HttpError(409, problems.join('; ') + '; fix these before completing the word');
   }
   Object.assign(w, {is_complete: complete, completed_by: user.id, completed_at: nowIso()});
   save('words', w);
+  // The word queue: the word's open assignment (being edited, or in review) is done.
+  const closed = complete && closeAssignment(w.id, 'done', user);
   const result = {id: w.id, is_complete: complete, completed_at: w.completed_at, completed_by_name: user.display_name};
   publish({kind: 'word_complete', ...result, by_id: user.id});
+  if (closed) publish({kind: 'word_assignment', word_id: w.id, by_id: user.id});
   return result;
 });
+
+// Why the word can't be completed yet (empty when it can), as api/words.py completion_problems: the
+// Prakrit IAST, the Sanskrit IAST, the grammar, at least one meaning, at least one locked occurrence,
+// and every meaning chosen by a locked occurrence. Unlocked occurrences don't block it.
+const HIDDEN_PROBLEM = 'The word is hidden';
+function completionProblems(w){
+  if (w.is_hidden) return [HIDDEN_PROBLEM];
+  const locked = occsOf(w.id).filter(o => o.is_locked);
+  const unused = (w.meanings || []).map((m, i) => locked.some(o => o.meaning_id === m.id) ? null : String(i + 1)).filter(Boolean);
+  const problems = [];
+  if (!w.iast) problems.push('The Prakrit IAST is empty');
+  if (w.derivedfrom_iast == null) problems.push('The Sanskrit (derived-from) IAST is empty');
+  if (w.grammar == null) problems.push('The grammar is empty');
+  if (!(w.meanings || []).length) problems.push('The word has no meanings');
+  if (!locked.length) problems.push('No occurrence is locked');
+  if (unused.length) problems.push(`Meaning${unused.length > 1 ? 's' : ''} ${unused.join(', ')} `
+    + `${unused.length > 1 ? 'have' : 'has'} no locked occurrence`);
+  return problems;
+}
 
 // ---------------------------------------------------------------- duplicate entry
 const HEADWORD_RE = /^[ऀ-ॿ꣠-ꣿ‌‍]+$/;
@@ -538,29 +790,44 @@ function headword(text){
   return [text, null];
 }
 
-function duplicatePlan(src, text){
+// What duplicating the word to `text` would do (api/words.py _duplicate_plan). Without merge, a
+// separate word is always made (a homograph when the spelling exists, even the word's own); with
+// merge, the occurrences go into an existing word of that spelling (targetId when there are several).
+function duplicatePlan(src, text, merge = false, targetId = null){
   const visibleSrc = occsOf(src.id).filter(o => !o.is_hidden);
   const [word, problem] = headword(text);
-  const plan = {word, iast: word && toIast(word), source_visible: visibleSrc.length, exists: false,
-    target_id: null, target_occurrence_count: 0, to_add: 0, already_there: 0, problem};
+  const plan = {word, iast: word && toIast(word), source_visible: visibleSrc.length, existing: [], exists: false,
+    merge: false, target_id: null, target_homograph: null, target_occurrence_count: 0, new_homograph: null,
+    to_add: 0, already_there: 0, problem};
   if (problem) return plan;
-  if (word === src.word) return {...plan, problem: 'This is the word itself; change the headword'};
   if (!visibleSrc.length) return {...plan, problem: 'This word has no visible occurrences to copy'};
-  const target = db.byText.get(word);
-  if (!target) return {...plan, to_add: visibleSrc.length};
+  const existing = (db.bySpelling.get(word) || []).map(e => ({id: e.id, is_hidden: e.is_hidden,
+    is_complete: e.is_complete, occ_count: occCount(e.id), homograph: homographOf(e),
+    first_meaning: plain(e.meanings?.[0]?.meaning) || null}));
+  Object.assign(plan, {existing, exists: existing.length > 0});
+  const candidates = existing.filter(e => e.id !== src.id);
+  if (!merge || !candidates.length){
+    if (merge) return {...plan, problem: 'The only word with this spelling is this word itself; untick merge to make a separate word'};
+    const visible = existing.filter(e => !e.is_hidden).length;
+    return {...plan, new_homograph: visible ? visible + 1 : null, to_add: visibleSrc.length};
+  }
+  const target = candidates.find(e => e.id === targetId) || (candidates.length === 1 ? candidates[0] : null);
+  if (!target) return {...plan, merge: true, problem: `Choose which ${word} to merge into`};
   const have = new Set(occsOf(target.id).map(o => o.line_id + ':' + o.word_number_in_line));
   const already = visibleSrc.filter(o => have.has(o.line_id + ':' + o.word_number_in_line)).length;
-  const p = {...plan, to_add: visibleSrc.length - already, already_there: already, exists: true,
-    target_id: target.id, target_occurrence_count: occCount(target.id)};
-  if (target.is_complete) p.problem = `${word} is marked complete; reopen it before adding occurrences to it`;
-  else if (target.is_hidden) p.problem = `${word} is hidden; unhide it before adding occurrences to it`;
-  else if (!p.to_add) p.problem = `${word} already has all ${p.already_there} of these occurrences`;
+  const p = {...plan, to_add: visibleSrc.length - already, already_there: already, merge: true,
+    target_id: target.id, target_homograph: target.homograph, target_occurrence_count: target.occ_count};
+  const name = headwordText(word, target.homograph);
+  if (target.is_complete) p.problem = `${name} is marked complete; reopen it before adding occurrences to it`;
+  else if (target.is_hidden) p.problem = `${name} is hidden; unhide it before adding occurrences to it`;
+  else if (!p.to_add) p.problem = `${name} already has all ${p.already_there} of these occurrences`;
   return p;
 }
 
 route('GET', '/api/words/(\\d+)/duplicate-preview', ({m, q}) => {
   currentUser();
-  return duplicatePlan(getWord(m[1]), q.get('word') || '');
+  const target = q.get('target_id');
+  return duplicatePlan(getWord(m[1]), q.get('word') || '', q.get('merge') === 'true', target ? Number(target) : null);
 });
 
 route('POST', '/api/words/(\\d+)/duplicate', ({m, body}) => {
@@ -568,20 +835,18 @@ route('POST', '/api/words/(\\d+)/duplicate', ({m, body}) => {
   const src = getWord(m[1]);
   const [word, problem] = headword(body.word);
   if (problem) throw new HttpError(422, problem);
-  let target = db.byText.get(word), created = false;
-  if (!target){
-    // Checked before creating it (the server creates it and rolls back on a problem).
-    const plan = duplicatePlan(src, word);
-    if (plan.problem) throw new HttpError(409, plan.problem);
-    const iast = toIast(word);
-    target = {id: db.nextWord, word, iast, iast_ascii: fold(iast), derivedfrom_iast: null, is_hidden: false,
-      hidden_changed_by: null, hidden_changed_at: null, is_complete: false, completed_by: null, completed_at: null};
-    db.words.set(target.id, target);
-    created = true;
-    reindex();
-  }
-  const plan = duplicatePlan(src, word);
+  const plan = duplicatePlan(src, word, !!body.merge, body.target_id ?? null);
   if (plan.problem) throw new HttpError(409, plan.problem);
+  const created = !plan.merge;
+  let target;
+  if (created){
+    const iast = toIast(word);
+    target = {id: db.nextWord, word, iast, iast_ascii: fold(iast), derivedfrom_iast: null, alternative_forms: null,
+      grammar: null, meanings: [], is_hidden: false, hidden_changed_by: null, hidden_changed_at: null,
+      is_complete: false, completed_by: null, completed_at: null};
+    db.words.set(target.id, target);
+    reindex();
+  } else target = db.words.get(plan.target_id);
   const have = new Set(occsOf(target.id).map(o => o.line_id + ':' + o.word_number_in_line));
   const copies = [];
   const at = nowIso();
@@ -589,7 +854,7 @@ route('POST', '/api/words/(\\d+)/duplicate', ({m, body}) => {
     if (o.is_hidden || have.has(o.line_id + ':' + o.word_number_in_line)) continue;
     copies.push({...o, id: db.nextOcc + copies.length, word_id: target.id, is_hidden: false,
       hidden_changed_by: null, hidden_changed_at: null, edited_by: null, edited_at: null, is_locked: false,
-      locked_by: null, locked_at: null, grammar: null, meaning: null,
+      locked_by: null, locked_at: null, meaning_id: null,
       copied_from: o.id, copied_by: user.id, copied_at: at});
   }
   for (const c of copies) db.occs.set(c.id, c);
@@ -601,55 +866,157 @@ route('POST', '/api/words/(\\d+)/duplicate', ({m, body}) => {
   return {...wordDetail(target), ...result};
 });
 
-// ---------------------------------------------------------------- export
+// ---------------------------------------------------------------- the dictionary entry (api/words.py _entry_html)
+// One paragraph from the locked occurrences:
+//   **headword (Prakrit IAST < Sanskrit IAST)** *grammar* Var. alternative forms. then per meaning
+//   [(i)] meaning, DIALECT. context Abbreviation specification; ...; cf. cross-reference.
 const pad = n => String(n).padStart(2, '0');
 const stamp = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-const exportStamp = user => { const d = new Date(); return `${stamp(d)} ${pad(d.getHours())}:${pad(d.getMinutes())} by ${user.display_name}`; };
-
-function occExportLines(list){
-  const out = [];
-  list.forEach((o, i) => {
-    const j = occJson(o);
-    out.push(`${i + 1}.`,
-      `  OCR Location:  ${j.page_number}-${j.line_number}-${j.word_number_in_line}`,
-      `  Book:          ${j.abbreviation} (${j.pdf_name})`,
-      `  Dialect:       ${j.dialect || '-'}`,
-      `  Context:       ${j.context || j.line_text}`,
-      `  Specification: ${j.specification || '-'}`,
-      `  Grammar:       ${j.grammar || '-'}`,
-      `  Meaning:       ${j.meaning || '-'}`,
-      '');
-  });
+const withPeriod = t => { t = t.trim(); return !t || /[.!?]$/.test(t) ? t : t + '.'; };
+function roman(n){
+  let out = '';
+  for (const [v, s] of [[1000, 'm'], [900, 'cm'], [500, 'd'], [400, 'cd'], [100, 'c'], [90, 'xc'], [50, 'l'],
+                        [40, 'xl'], [10, 'x'], [9, 'ix'], [5, 'v'], [4, 'iv'], [1, 'i']]){
+    while (n >= v){ out += s; n -= v; }
+  }
   return out;
 }
-const visibleSorted = w => sortOccs(occsOf(w.id).filter(o => !o.is_hidden));
+const crossrefHtml = x => x.toLowerCase().startsWith('cf') ? x : 'cf. ' + x;
 
-function textDownload(text, filename){
-  return new Response(text, {status: 200, headers: {'Content-Type': 'text/plain; charset=utf-8',
+function entryHtml(w){
+  const h = homographOf(w);
+  const head = escText(w.word) + (h ? `<sup>${h}</sup>` : '');
+  const names = [w.iast, w.derivedfrom_iast].filter(Boolean).map(escText).join(' &lt; ');
+  const parts = [`<b>${head}${names ? ` (${names})` : ''}</b>`];
+  if (w.grammar) parts.push(`<i>${w.grammar.replaceAll('<i>', '').replaceAll('</i>', '')}</i>`);
+  if (w.alternative_forms) parts.push(`Var. ${withPeriod(escText(w.alternative_forms))}`);
+  const byMeaning = new Map();
+  for (const o of sortOccs(occsOf(w.id).filter(o => o.is_locked))){
+    if (!byMeaning.has(o.meaning_id)) byMeaning.set(o.meaning_id, []);
+    byMeaning.get(o.meaning_id).push(o);
+  }
+  const meanings = meaningsOf(w);
+  for (const m of meanings){
+    const cites = [];
+    let dialect = null;
+    for (const o of byMeaning.get(m.id) || []){
+      const e = entriesOf(o);
+      let cite = [o.context || escText(db.lines.get(o.line_id).text), escText(e.abbreviation), o.specification]
+        .filter(Boolean).join(' ');
+      if (e.dialect && e.dialect !== dialect) cite = `${withPeriod(escText(e.dialect))} ${cite}`;
+      dialect = e.dialect || dialect;
+      cites.push(cite);
+    }
+    cites.push(...m.crossrefs.map(x => crossrefHtml(escText(x.crossref))));
+    const text = m.meaning + (cites.length ? ', ' + cites.join('; ') : '');
+    parts.push((meanings.length > 1 ? `(${roman(m.number)}) ` : '') + withPeriod(text));
+  }
+  return parts.join(' ');
+}
+
+route('GET', '/api/words/(\\d+)/entry', ({m}) => {
+  currentUser();
+  const w = getWord(m[1]);
+  const h = homographOf(w), html = entryHtml(w);
+  // the plain text keeps the homograph number as superscript digits
+  const text = plain(h ? html.replace(`<sup>${h}</sup>`, headwordText('', h)) : html);
+  return {word: w.word, homograph: h, html, text};
+});
+
+// ---- a minimal Word (.docx) file (api/docx.py): a zip of three XML parts, stored uncompressed
+const DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const DOCX_PARTS = {
+  '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n<Default Extension="xml" ContentType="application/xml"/>\n<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>\n</Types>',
+  '_rels/.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>\n</Relationships>',
+};
+const xmlEscape = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Bold and italic for both Latin and complex scripts (Word treats Devanagari as a complex script).
+function paragraphXml(rich){
+  const tpl = document.createElement('template');
+  tpl.innerHTML = rich || '';
+  const runs = [], depth = {B: 0, I: 0, SUP: 0};
+  (function walk(node){
+    for (const n of node.childNodes){
+      if (n.nodeType === Node.TEXT_NODE){
+        if (!n.nodeValue) continue;
+        const props = (depth.B ? '<w:b/><w:bCs/>' : '') + (depth.I ? '<w:i/><w:iCs/>' : '')
+          + (depth.SUP ? '<w:vertAlign w:val="superscript"/>' : '');
+        runs.push(`<w:r>${props ? `<w:rPr>${props}</w:rPr>` : ''}<w:t xml:space="preserve">${xmlEscape(n.nodeValue)}</w:t></w:r>`);
+      } else if (n.nodeType === Node.ELEMENT_NODE){
+        const t = n.tagName in depth ? n.tagName : null;
+        if (t) depth[t]++;
+        walk(n);
+        if (t) depth[t]--;
+      }
+    }
+  })(tpl.content);
+  return '<w:p>' + runs.join('') + '</w:p>';
+}
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++){ let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+  return t;
+})();
+function crc32(bytes){
+  let c = 0xFFFFFFFF;
+  for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function zip(files){   // [[name, text]] -> Uint8Array (no compression)
+  const enc = new TextEncoder(), local = [], central = [];
+  let offset = 0;
+  for (const [name, text] of files){
+    const nb = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+    const head = (sig, extra) => {
+      const h = new DataView(new ArrayBuffer(extra));
+      h.setUint32(0, sig, true);
+      return h;
+    };
+    const lh = head(0x04034b50, 30);
+    lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);   // version, UTF-8 names
+    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
+    lh.setUint16(26, nb.length, true);
+    local.push(new Uint8Array(lh.buffer), nb, data);
+    const ch = head(0x02014b50, 46);
+    ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
+    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
+    ch.setUint16(28, nb.length, true); ch.setUint32(42, offset, true);
+    central.push(new Uint8Array(ch.buffer), nb);
+    offset += 30 + nb.length + data.length;
+  }
+  const size = central.reduce((n, a) => n + a.length, 0);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true); end.setUint16(8, files.length, true); end.setUint16(10, files.length, true);
+  end.setUint32(12, size, true); end.setUint32(16, offset, true);
+  const parts = [...local, ...central, new Uint8Array(end.buffer)];
+  const out = new Uint8Array(parts.reduce((n, a) => n + a.length, 0));
+  let i = 0;
+  for (const p of parts){ out.set(p, i); i += p.length; }
+  return out;
+}
+function docx(paragraphs){
+  const body = paragraphs.map(paragraphXml).join('');
+  return zip([...Object.entries(DOCX_PARTS), ['word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n<w:body>${body}<w:sectPr/></w:body>\n</w:document>`]]);
+}
+function download(data, type, filename){
+  return new Response(data, {status: 200, headers: {'Content-Type': type,
     'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`}});
 }
 
 route('GET', '/api/words/(\\d+)/export', ({m}) => {
-  const user = currentUser();
+  currentUser();
   const w = getWord(m[1]);
   if (!w.is_complete) throw new HttpError(409, 'Only completed words can be exported; mark the word complete first');
-  const rows = visibleSorted(w);
-  const out = [`Word: ${w.word}`, `IAST: ${w.iast || '-'}`, `Derived from: ${w.derivedfrom_iast || '-'}`,
-    `Occurrences exported: ${rows.length}`, `Exported: ${exportStamp(user)}`, '', ...occExportLines(rows)];
-  return textDownload(out.join('\n'), `${w.word}_occurrences.txt`);
+  return download(docx([entryHtml(w)]), DOCX_TYPE, `${headwordText(w.word, homographOf(w))}.docx`);
 });
 
 route('GET', '/api/export/completed', () => {
-  const user = currentUser();
-  const words = db.sorted.filter(w => w.is_complete);
-  const per = words.map(w => [w, visibleSorted(w)]);
-  const out = [`Completed words exported: ${words.length}`,
-    `Occurrences exported: ${per.reduce((n, [, r]) => n + r.length, 0)}`, `Exported: ${exportStamp(user)}`, ''];
-  for (const [w, rows] of per){
-    out.push('='.repeat(60), `Word: ${w.word}`, `IAST: ${w.iast || '-'}`, `Derived from: ${w.derivedfrom_iast || '-'}`,
-      `Occurrences: ${rows.length}`, '', ...occExportLines(rows));
-  }
-  return textDownload(out.join('\n'), `completed_words_${stamp(new Date())}.txt`);
+  currentUser();
+  return download(docx(db.sorted.filter(w => w.is_complete).map(entryHtml)), DOCX_TYPE,
+    `completed_entries_${stamp(new Date())}.docx`);
 });
 
 // ---------------------------------------------------------------- PDFs
@@ -694,11 +1061,175 @@ route('GET', '/api/progress', () => {
     week_start: localIso(week), month_start: localIso(month)};
 });
 
+function periodStarts(){
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const week = new Date(today); week.setDate(today.getDate() - ((today.getDay() + 6) % 7));
+  return {now, today, week, month: new Date(now.getFullYear(), now.getMonth(), 1)};
+}
+
+// Admins: each editor's and chief editor's work per period, from the word queue (api/progress.py).
+//   assigned: words they took · locked: words they sent for review · completed: an editor's words
+//   that were completed, or the words a chief editor (or admin) marked complete. Once per word.
+route('GET', '/api/progress/users', () => {
+  requireRole('admin');
+  const p = periodStarts();
+  const periods = {today: p.today, week: p.week, month: p.month, all: null};
+  const count = (rows, wordOf, when) => Object.fromEntries(Object.entries(periods).map(([k, start]) =>
+    [k, new Set(rows.filter(r => when(r) && (!start || Date.parse(when(r)) >= start)).map(wordOf)).size]));
+  const assignments = [...db.assignments.values()];
+  const users = [];
+  for (const u of db.users.values()){
+    const mine = assignments.filter(a => a.editor_id === u.id);
+    const marked = [...db.words.values()].filter(w => w.is_complete && w.completed_by === u.id);
+    if (!(['editor', 'chief_editor'].includes(u.role) || mine.length || marked.length)) continue;
+    const isEditor = u.role === 'editor';
+    const assigned = count(mine, a => a.word_id, a => a.assigned_at);
+    const locked = count(mine, a => a.word_id, a => a.submitted_at);
+    const completed = isEditor ? count(mine, a => a.word_id, a => a.status === 'done' && a.closed_at)
+      : count(marked, w => w.id, w => w.completed_at);
+    const stats = Object.fromEntries(Object.keys(periods).map(k => [k,
+      {assigned: assigned[k], locked: isEditor ? locked[k] : null, completed: completed[k]}]));
+    users.push({id: u.id, username: u.username, display_name: u.display_name, role: u.role, is_active: u.is_active,
+      chief_editor_name: userName(u.chief_editor_id), stats});
+  }
+  // Each chief editor followed by the editors under them; then editors without one; then admins.
+  const key = u => u.role === 'chief_editor' ? [0, u.display_name.toLowerCase(), 0, '']
+    : u.role === 'editor' ? [u.chief_editor_name ? 0 : 1, (u.chief_editor_name || '').toLowerCase(), 1, u.display_name.toLowerCase()]
+    : [2, u.display_name.toLowerCase(), 0, ''];
+  users.sort((a, b) => { const x = key(a), y = key(b); for (let i = 0; i < 4; i++){ const c = cmp(x[i], y[i]); if (c) return c; } return 0; });
+  return {as_of: localIso(p.now), today_start: localIso(p.today), week_start: localIso(p.week),
+    month_start: localIso(p.month), users};
+});
+
+// Admins: every assigned word (taken and not given back), oldest first; missing steps say "Pending".
+route('GET', '/api/progress/assignments.csv', () => {
+  requireRole('admin');
+  const when = ts => { if (!ts) return 'Pending'; const d = new Date(ts); return `${stamp(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`; };
+  const cell = v => /[",\r\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+  const rows = [['Word', 'Assigned To', 'Date Assigned', 'Locked', 'Date Locked', 'Chief Editor', 'Completed', 'Date Completed']];
+  const list = [...db.assignments.values()].filter(a => a.status !== 'released')
+    .sort((a, b) => Date.parse(a.assigned_at) - Date.parse(b.assigned_at) || a.id - b.id);
+  for (const a of list){
+    const w = db.words.get(a.word_id), editor = db.users.get(a.editor_id);
+    const chief = db.users.get(a.reviewer_id) || db.users.get(editor?.chief_editor_id);
+    const done = a.status === 'done';
+    rows.push([headwordText(w.word, homographOf(w)), editor?.username || '', when(a.assigned_at),
+      a.submitted_at ? 'Yes' : 'Pending', when(a.submitted_at), chief?.username || 'Pending',
+      done ? 'Yes' : 'Pending', done ? when(a.closed_at) : 'Pending']);
+  }
+  return download('﻿' + rows.map(r => r.map(cell).join(',')).join('\r\n') + '\r\n', 'text/csv; charset=utf-8',
+    `assigned_words_${stamp(new Date())}.csv`);
+});
+
+// ---------------------------------------------------------------- the word queue (api/queue.py)
+const isOpen = a => a.status === 'editing' || a.status === 'review';
+const openAssignment = wordId => [...db.assignments.values()].find(a => a.word_id === wordId && isOpen(a)) || null;
+
+// Closes the word's open assignment ('done' or 'released'); returns it, or null if there was none.
+function closeAssignment(wordId, status, user){
+  const a = openAssignment(wordId);
+  if (!a) return null;
+  Object.assign(a, {status, closed_by: user.id, closed_at: nowIso()});
+  save('assignments', a);
+  return a;
+}
+
+// The user's chief editor, if they have one who can still review.
+function chiefOf(user){
+  const c = db.users.get(db.users.get(user.id)?.chief_editor_id);
+  return c && c.is_active && ROLE_RANK[c.role] >= ROLE_RANK.chief_editor ? c : null;
+}
+
+function assignmentChanged(wordId, user, message){
+  publish({kind: 'word_assignment', word_id: wordId, by_id: user.id});
+  return {word_id: wordId, message};
+}
+
+route('POST', '/api/words/(\\d+)/assign', ({m}) => {
+  const user = requireRole('editor');
+  const w = getWord(m[1]);
+  if (w.is_hidden) throw new HttpError(409, "A hidden word can't be assigned; unhide it first");
+  if (w.is_complete) throw new HttpError(409, 'This word is already complete');
+  const other = openAssignment(w.id);
+  if (other) throw new HttpError(409, `${w.word} is already assigned to ${userName(other.editor_id) || 'someone'}`);
+  const a = {id: db.nextAssignment++, word_id: w.id, editor_id: user.id, reviewer_id: null, status: 'editing',
+    assigned_at: nowIso(), submitted_at: null, returned_at: null, closed_by: null, closed_at: null};
+  db.assignments.set(a.id, a);
+  save('assignments', a);
+  return assignmentChanged(w.id, user, `Assigned ${w.word} to you`);
+});
+
+route('POST', '/api/words/(\\d+)/release', ({m}) => {
+  const user = requireRole('editor');
+  const a = openAssignment(Number(m[1]));
+  if (!a) throw new HttpError(409, 'This word is not assigned to anyone');
+  const isAdmin = ROLE_RANK[user.role] >= ROLE_RANK.admin;
+  if (a.editor_id !== user.id && !isAdmin) throw new HttpError(409, 'Only the editor it is assigned to can release this word');
+  if (a.status === 'review' && !isAdmin)
+    throw new HttpError(409, 'This word is with your chief editor for review; ask them to send it back first');
+  closeAssignment(a.word_id, 'released', user);
+  return assignmentChanged(a.word_id, user, 'Released the word');
+});
+
+route('POST', '/api/words/(\\d+)/submit', ({m}) => {
+  const user = requireRole('editor');
+  const a = openAssignment(Number(m[1]));
+  if (!a || a.editor_id !== user.id) throw new HttpError(409, 'This word is not assigned to you');
+  if (a.status === 'review') throw new HttpError(409, 'This word is already with your chief editor for review');
+  const chief = chiefOf(user);
+  if (!chief) throw new HttpError(409, 'You have no chief editor to send words to; ask an admin to set one in User management');
+  const problems = completionProblems(getWord(a.word_id));
+  if (problems.length) throw new HttpError(409, problems.join('; ') + '; fix these before sending the word for review');
+  Object.assign(a, {status: 'review', reviewer_id: chief.id, submitted_at: nowIso()});
+  save('assignments', a);
+  return assignmentChanged(a.word_id, user, `Sent to ${chief.display_name} for review`);
+});
+
+route('POST', '/api/words/(\\d+)/return', ({m}) => {
+  const user = requireRole('chief_editor');
+  const a = openAssignment(Number(m[1]));
+  if (!a || a.status !== 'review') throw new HttpError(409, 'This word is not waiting for review');
+  if (a.reviewer_id !== user.id && ROLE_RANK[user.role] < ROLE_RANK.admin)
+    throw new HttpError(409, "This word is waiting for another chief editor's review");
+  Object.assign(a, {status: 'editing', returned_at: nowIso()});
+  save('assignments', a);
+  return assignmentChanged(a.word_id, user, 'Sent the word back to its editor');
+});
+
+function queueItem(a){
+  const w = db.words.get(a.word_id);
+  return {id: a.id, word_id: w.id, word: w.word, homograph: homographOf(w), iast: w.iast, occ_count: occCount(w.id),
+    status: a.status, assigned_at: a.assigned_at, submitted_at: a.submitted_at, returned_at: a.returned_at,
+    editor_id: a.editor_id, editor_name: userName(a.editor_id), reviewer_name: userName(a.reviewer_id),
+    problems: completionProblems(w)};
+}
+
+route('GET', '/api/queue', () => {
+  const user = requireRole('editor');
+  const all = [...db.assignments.values()];
+  const mine = all.filter(a => a.editor_id === user.id && isOpen(a))
+    .sort((a, b) => cmp(a.status, b.status) || Date.parse(a.assigned_at) - Date.parse(b.assigned_at)).map(queueItem);
+  const toReview = ROLE_RANK[user.role] >= ROLE_RANK.chief_editor
+    ? all.filter(a => a.reviewer_id === user.id && a.status === 'review')
+      .sort((a, b) => Date.parse(a.submitted_at) - Date.parse(b.submitted_at)).map(queueItem)
+    : [];
+  const chief = chiefOf(user);
+  return {mine, to_review: toReview, chief_editor: chief && {id: chief.id, display_name: chief.display_name}};
+});
+
 // ---------------------------------------------------------------- users (admins)
 const ROLES = Object.keys(ROLE_RANK);
 const USERNAME_RE = /^[A-Za-z0-9._-]{2,40}$/;
 const userJson = u => ({id: u.id, username: u.username, display_name: u.display_name, role: u.role,
-  is_active: u.is_active, created_at: u.created_at, last_login_at: u.last_login_at});
+  is_active: u.is_active, created_at: u.created_at, last_login_at: u.last_login_at, chief_editor_id: u.chief_editor_id ?? null});
+// The chief editor to store for a user of this role: only editors have one, an active chief editor.
+function chiefEditorId(role, chiefId){
+  if (role !== 'editor' || chiefId == null) return null;
+  const c = db.users.get(Number(chiefId));
+  if (!c || !c.is_active || c.role !== 'chief_editor') throw new HttpError(422, 'The chief editor must be an active user with the chief editor role');
+  return c.id;
+}
 function checkPassword(p){
   if (typeof p !== 'string' || p.length < 8) throw new HttpError(422, 'The password needs at least 8 characters');
 }
@@ -729,8 +1260,10 @@ route('POST', '/api/users', ({body}) => {
   const existing = [...db.users.values()].find(u => u.username.toLowerCase() === username.toLowerCase());
   if (existing) throw new HttpError(409, existing.is_active ? `'${username}' already exists`
     : `'${username}' was removed earlier; restore that user instead (under Removed users)`);
-  const u = {id: db.nextUser++, username, display_name: displayName(body.display_name), role: body.role,
-    password: body.password, is_active: true, created_at: nowIso(), last_login_at: null};
+  const u = {id: db.nextUser, username, display_name: displayName(body.display_name), role: body.role,
+    password: body.password, is_active: true, created_at: nowIso(), last_login_at: null,
+    chief_editor_id: chiefEditorId(body.role, body.chief_editor_id)};
+  db.nextUser++;
   db.users.set(u.id, u);
   save('users', u);
   return userJson(u);
@@ -746,6 +1279,12 @@ route('PUT', '/api/users/(\\d+)', ({m, body}) => {
     if (!ROLES.includes(body.role)) throw new HttpError(422, 'Unknown role');
     if (u.id === me.id) throw new HttpError(409, "You can't change your own role");
     change.role = body.role;
+  }
+  // A user who stops being an editor loses their chief editor; chief_editor_id sent (even null) = change it.
+  const role = body.role || u.role;
+  if ('chief_editor_id' in body || role !== 'editor'){
+    const chief = chiefEditorId(role, 'chief_editor_id' in body ? body.chief_editor_id : u.chief_editor_id);
+    if (chief !== (u.chief_editor_id ?? null)) change.chief_editor_id = chief;
   }
   if (body.password != null){ checkPassword(body.password); change.password = body.password; }
   if (Object.keys(change).length){ Object.assign(u, change); save('users', u); }
@@ -790,14 +1329,23 @@ route('GET', '/api/wordlist/letters', () => {
   return {vowels: VOWELS.map(entry), consonants: CONSONANTS.map(entry), other: entry(OTHER), has_scores: scored};
 });
 
+// The word's open assignment, or else its latest finished one (wordlist.py ASSIGNMENT_JSON); released
+// ones don't show.
+function assignmentJson(w){
+  let a = null;
+  for (const x of db.assignments.values()) if (x.word_id === w.id && x.status !== 'released' && (!a || x.id > a.id)) a = x;
+  return a && {status: a.status, editor_id: a.editor_id, editor_name: userName(a.editor_id),
+    reviewer_name: userName(a.reviewer_id), assigned_at: a.assigned_at, submitted_at: a.submitted_at};
+}
+
 function wordListItem(w){
   const list = occsOf(w.id);
   const review = db.reviews.get(w.word);
   const byCopy = list.length > 0 && list.every(o => o.copied_from != null);
-  const item = {id: w.id, word: w.word, iast: w.iast, occ_count: list.length, is_hidden: w.is_hidden,
+  const item = {id: w.id, word: w.word, homograph: homographOf(w), iast: w.iast, occ_count: list.length, is_hidden: w.is_hidden,
     hidden_changed_at: w.hidden_changed_at, hidden_changed_by_name: userName(w.hidden_changed_by),
     is_complete: w.is_complete, confidence: review ? review[0] : null, samples: (review && review[1]) || [],
-    samples_from: 'review', added_by_copy: byCopy, copied_from_words: []};
+    assignment: assignmentJson(w), samples_from: 'review', added_by_copy: byCopy, copied_from_words: []};
   if (byCopy){
     item.copied_from_words = [...new Set(list.map(o => db.occs.get(o.copied_from))
       .filter(Boolean).map(s => db.words.get(s.word_id)?.word).filter(Boolean))].sort(cmp);
@@ -838,8 +1386,8 @@ route('GET', '/api/wordlist/locate', ({q}) => {
   const w = getWord(q.get('word_id'));
   const pageSize = Math.min(500, Math.max(10, Number(q.get('page_size') || 50)));
   const letter = letterOf(w.word);
-  const before = db.sorted.filter(x => letterOf(x.word) === letter && x.word < w.word).length;
-  return {word_id: w.id, word: w.word, letter, page: Math.floor(before / pageSize) + 1};
+  const before = db.sorted.filter(x => letterOf(x.word) === letter && wordOrder(x, w) < 0).length;
+  return {word_id: w.id, word: w.word, homograph: homographOf(w), letter, page: Math.floor(before / pageSize) + 1};
 });
 
 // ---------------------------------------------------------------- fetch
@@ -877,10 +1425,31 @@ window.fetch = function(input, init = {}){
   return realFetch(input, init);
 };
 
+// Links to /api/... (the progress page's Download CSV) would leave the demo: answer them here and
+// save what comes back as a file.
+document.addEventListener('click', async e => {
+  const a = e.target.closest && e.target.closest('a[href]');
+  if (!a) return;
+  const url = new URL(a.href, location.href);
+  if (url.origin !== location.origin || !url.pathname.includes('/api/')) return;
+  e.preventDefault();
+  const res = await handle(url, {});
+  if (!res.ok){ alert((await res.json().catch(() => ({}))).detail || `Request failed (${res.status})`); return; }
+  const cd = res.headers.get('Content-Disposition') || '';
+  const m = cd.match(/filename\*=UTF-8''([^;]+)/);
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(await res.blob());
+  link.download = m ? decodeURIComponent(m[1]) : (a.getAttribute('download') || 'download');
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}, true);
+
 // ---------------------------------------------------------------- demo notes in the pages
-const DEMO_ACCOUNTS = [['admin', 'admin123', 'Admin: everything, and user management'],
-  ['chief1', 'chief123', 'Chief editor: also completes words and sees progress'],
-  ['editor1', 'editor123', 'Editor: edits, locks, hides and duplicates'],
+const DEMO_ACCOUNTS = [['admin', 'admin123', 'Admin: everything, user management and work by user'],
+  ['chief1', 'chief123', 'Chief editor: also reviews and completes words, progress'],
+  ['editor1', 'editor123', 'Editor: edits, locks, hides, duplicates, takes words to the queue'],
   ['viewer1', 'viewer123', 'Viewer: browses, copies and exports completed words']];
 
 function resetDemo(){

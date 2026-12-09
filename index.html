@@ -24,10 +24,11 @@
   <a id="wordListBtn" class="header-btn" href="wordlist.html" title="Browse all words letter by letter, with sample sentences and AI scores, and hide the noise">Word list</a>
   <div class="spacer"></div>
   <span id="status"></span>
-  <button id="exportAllBtn" type="button" hidden title="Download every completed word (visible occurrences only) as one text file">Export completed</button>
+  <button id="exportAllBtn" type="button" hidden title="Download the dictionary entries of all completed words as one Word file">Export completed</button>
   <div class="user-wrap">
     <button id="userLabel" type="button" aria-haspopup="true" aria-expanded="false"></button>
     <div id="userMenu" hidden>
+      <a id="queueLink" href="queue.html" hidden>Word queue</a>
       <a id="progressLink" href="progress.html" hidden>Progress</a>
       <a id="usersLink" href="users.html" hidden>User management</a>
       <button id="logoutBtn" type="button">Log out</button>
@@ -88,10 +89,25 @@
     <label>New headword
       <input id="dupInput" spellcheck="false" maxlength="200" placeholder="Devanagari or IAST"></label>
     <div id="dupPreview" class="dup-preview" aria-live="polite"></div>
-    <p class="dup-note">Each copy keeps the context and specification. Grammar and meaning are left empty, and the copies start unlocked.</p>
+    <label class="dup-check" id="dupMergeRow" hidden><input type="checkbox" id="dupMerge"> <span id="dupMergeLabel"></span></label>
+    <select id="dupTarget" class="dup-target" hidden aria-label="Which word to merge into"></select>
+    <p class="dup-note">Each copy keeps the context and specification. The meaning is left empty, and the copies start unlocked.</p>
     <div class="modal-actions">
       <button type="button" id="dupCancel">Cancel</button>
       <button type="submit" class="primary" id="dupSave" disabled>Save</button>
+    </div>
+  </form>
+</div>
+
+<div id="xrefOverlay" class="modal-overlay" hidden>
+  <form id="xrefForm" class="modal-card" autocomplete="off" role="dialog" aria-modal="true" aria-labelledby="xrefTitle">
+    <h2 id="xrefTitle">Add cross-reference</h2>
+    <p id="xrefIntro" class="dup-intro"></p>
+    <label>Cross-reference
+      <input id="xrefInput" spellcheck="false" maxlength="1000" placeholder="e.g. another book and the place in it"></label>
+    <div class="modal-actions">
+      <button type="button" id="xrefCancel">Cancel</button>
+      <button type="submit" class="primary" id="xrefSave">Add</button>
     </div>
   </form>
 </div>

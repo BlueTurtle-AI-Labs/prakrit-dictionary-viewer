@@ -14,8 +14,7 @@
 <body>
 
 <header>
-  <h1>Prakrit Dictionary Engine<small>Word list</small></h1>
-  <a class="header-btn" href="./">← Back to the dictionary</a>
+  <h1><a class="logo-link" href="./" title="Back to the dictionary">Prakrit Dictionary Engine<small>Word list</small></a></h1>
   <div class="spacer"></div>
   <span id="wlUser" class="wl-user"></span>
 </header>
@@ -60,8 +59,10 @@
     <label>Correct spelling
       <input id="dupInput" spellcheck="false" maxlength="200" placeholder="Devanagari or IAST"></label>
     <div id="dupPreview" class="dup-preview" aria-live="polite"></div>
+    <label class="dup-check" id="dupMergeRow" hidden><input type="checkbox" id="dupMerge"> <span id="dupMergeLabel"></span></label>
+    <select id="dupTarget" class="dup-target" hidden aria-label="Which word to merge into"></select>
     <label class="wl-check"><input type="checkbox" id="dupHide"> <span id="dupHideLabel"></span></label>
-    <p class="dup-note">Each copy keeps the context and specification. Grammar and meaning are left empty, and the copies start unlocked.</p>
+    <p class="dup-note">Each copy keeps the context and specification. The meaning is left empty, and the copies start unlocked.</p>
     <div class="modal-actions">
       <button type="button" id="dupCancel">Cancel</button>
       <button type="submit" class="primary" id="dupSave" disabled>Duplicate</button>

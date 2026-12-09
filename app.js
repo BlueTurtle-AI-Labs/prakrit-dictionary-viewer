@@ -12,9 +12,11 @@ let canComplete = false;    // chief_editor and up: complete/reopen words
 const ROLE_RANK = {viewer: 1, editor: 2, chief_editor: 3, admin: 4};   // same as api/auth.py
 let currentWord = null;     // word detail from the API (id, word, total, hidden_total, prev_id, next_id, is_hidden, ...)
 let occs = [];              // the shown page of currentWord's occurrences, visible first (server order)
-let occInfo = null;         // counts over all its occurrences (total, visible, hidden, unlocked, missing) + page, pages
+let occInfo = null;         // counts over all its occurrences (total, visible, hidden, locked, unlocked) + page, pages
 let currentOccId = null;    // id of the occurrence shown in the PDF pane
-// The occurrence entry being edited, if any: {occId, draft: {context, grammar, meaning, specification},
+let lockedOccs = [];        // currentWord's locked occurrences, listed above the occurrence list
+let lockedTotal = 0;        // how many there are (the server caps lockedOccs)
+// The occurrence entry being edited, if any: {occId, draft: {context, meaning_id, specification},
 // baseEditedAt (edited_at when editing began)}.
 let contextEdit = null;
 let wordLoadToken = 0;      // guards against out-of-order responses when navigating quickly
@@ -93,6 +95,98 @@ function escapeHtml(s){
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
+// Homographs (words sharing a spelling): the number as a superscript (जय²). The
+// server sends `homograph` only when two or more words of that spelling are visible.
+const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
+const homographSup = h => h ? `<sup class="homograph">${h}</sup>` : '';
+const headwordHtml = (word, h) => escapeHtml(word) + homographSup(h);
+const headwordText = (word, h) => word + (h ? String(h).replace(/\d/g, d => SUP_DIGITS[d]) : '');
+
+// ================= limited rich text (bold, italic) =================
+// Context, specification, grammar and meanings are stored as HTML with only <b> and <i> and escaped
+// text (api/richtext.py). richClean() cleans exactly like the server's sanitize(), so an unchanged box
+// compares equal to the stored value. makeRich() turns a contenteditable <div> into a box with the
+// same value / readOnly / placeholder / select() as an <input>, with Ctrl+B and Ctrl+I.
+const escText = s => String(s).replace(/[&<>]/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;'}[c]));
+
+function richClean(html){
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html || '';
+  const out = [], open = [];
+  const TAGS = {B: 'b', STRONG: 'b', I: 'i', EM: 'i'}, BREAKS = new Set(['BR', 'DIV', 'P', 'LI', 'TR', 'TD']);
+  (function walk(node){
+    for (const n of node.childNodes){
+      if (n.nodeType === Node.TEXT_NODE){ out.push(escText(n.nodeValue)); continue; }
+      if (n.nodeType !== Node.ELEMENT_NODE || n.tagName === 'SCRIPT' || n.tagName === 'STYLE') continue;
+      const t = TAGS[n.tagName];
+      if (t && !open.includes(t)){
+        open.push(t); out.push(`<${t}>`); walk(n); out.push(`</${t}>`); open.pop();
+      } else {
+        if (BREAKS.has(n.tagName)) out.push(' ');
+        walk(n);
+        if (BREAKS.has(n.tagName)) out.push(' ');
+      }
+    }
+  })(tpl.content);
+  let s = out.join('').replace(/\u00a0/g, ' ').split(/\s+/).filter(Boolean).join(' ');
+  for (;;){
+    const t = s.replace(/<b><\/b>|<i><\/i>/g, '')
+      .replace(/<(b|i)> /g, ' <$1>').replace(/ <\/(b|i)>/g, '</$1> ')
+      .split(/\s+/).filter(Boolean).join(' ');
+    if (t === s) break;
+    s = t;
+  }
+  return richPlain(s) ? s : '';
+}
+
+// The text without markup (dropdowns, status line, empty checks).
+function richPlain(html){
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html || '';
+  return collapseSpaces(tpl.content.textContent);
+}
+
+function makeRich(div){
+  if (div.dataset.rich) return div;
+  div.dataset.rich = '1';
+  div.setAttribute('role', 'textbox');
+  div.spellcheck = false;
+  Object.defineProperties(div, {
+    value: {get(){ return richClean(div.innerHTML); }, set(v){ div.innerHTML = v || ''; }},
+    readOnly: {get(){ return div.hasAttribute('readonly'); },
+               set(ro){ div.toggleAttribute('readonly', !!ro); div.contentEditable = ro ? 'false' : 'true'; }},
+    placeholder: {get(){ return div.dataset.placeholder || ''; }, set(p){ div.dataset.placeholder = p || ''; }},
+  });
+  div.select = () => {
+    const r = document.createRange(); r.selectNodeContents(div);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  };
+  if (!div.hasAttribute('contenteditable')) div.contentEditable = 'true';
+  div.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey){
+      const k = e.key.toLowerCase();
+      if (k === 'b' || k === 'i'){ e.preventDefault(); if (!div.readOnly) document.execCommand(k === 'b' ? 'bold' : 'italic'); }
+      if (k === 'u') e.preventDefault();   // no underline
+    }
+    if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) e.preventDefault();   // one line; Enter is handled by the box's owner
+  });
+  // Paste as plain text (formatting from other programs is not kept; use Ctrl+B / Ctrl+I).
+  div.addEventListener('paste', e => {
+    e.preventDefault();
+    if (!div.readOnly) document.execCommand('insertText', false, (e.clipboardData || window.clipboardData).getData('text/plain'));
+  });
+  div.addEventListener('drop', e => e.preventDefault());
+  // Keep :empty (for the placeholder) true once everything is deleted (browsers leave a <br>).
+  div.addEventListener('input', () => { if (!div.textContent.trim() && div.innerHTML) div.innerHTML = ''; });
+  return div;
+}
+
+// Puts the caret at the end of a rich box (after a re-render).
+function caretToEnd(div){
+  const r = document.createRange(); r.selectNodeContents(div); r.collapse(false);
+  const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+}
+
 function formatWhen(iso){
   if (!iso) return '';
   const d = new Date(iso);
@@ -131,6 +225,8 @@ function showLogin(){
   canComplete = false;
   currentWord = null;
   occs = [];
+  lockedOccs = [];
+  lockedTotal = 0;
   occInfo = null;
   currentOccId = null;
   contextEdit = null;
@@ -139,6 +235,7 @@ function showLogin(){
   pdfDocs.clear();
   userLabel.textContent = '';
   el('exportAllBtn').hidden = true;
+  el('queueLink').hidden = true;
   el('progressLink').hidden = true;
   el('usersLink').hidden = true;
   setUserMenu(false);
@@ -189,6 +286,7 @@ function onLoggedIn(user){
   canComplete = (ROLE_RANK[user.role] || 0) >= ROLE_RANK.chief_editor;
   userLabel.textContent = `${user.display_name} (${user.role.replace('_', ' ')})`;
   el('exportAllBtn').hidden = false;
+  el('queueLink').hidden = !canEdit;          // the word queue: the words assigned to you
   el('progressLink').hidden = !canComplete;   // the progress page is for chief editors and admins
   el('usersLink').hidden = (ROLE_RANK[user.role] || 0) < ROLE_RANK.admin;
   loginOverlay.hidden = true;
@@ -197,9 +295,14 @@ function onLoggedIn(user){
   // Reopen the entry named in the URL (?entry=<headword>), so a refresh or a shared link lands on the same word.
   const entry = entryFromUrl();
   const first = () => apiJson('/api/words/first');
+  const entryId = Number(new URL(location.href).searchParams.get('id')) || null;
+  const lookup = () => apiJson(`/api/words/lookup?word=${encodeURIComponent(entry)}`);
   if (!entry) openWord(first);
   else
-    openWord(() => apiJson(`/api/words/lookup?word=${encodeURIComponent(entry)}`).catch(err => {
+    openWord(() => (entryId
+      // a homograph's link: that word, if it still has this spelling
+      ? apiJson(`/api/words/${entryId}`).then(w => w.word === entry ? w : lookup(), () => lookup())
+      : lookup()).catch(err => {
       if (err.message !== 'Word not found') throw err;
       updateStatus(`Entry ${entry} does not exist, showing the first entry`, true);
       return first();
@@ -212,9 +315,12 @@ function entryFromUrl(){
   return (new URLSearchParams(location.search).get('entry') || '').trim() || null;
 }
 
-function setEntryInUrl(word){
+function setEntryInUrl(w){
   const url = new URL(location.href);
-  url.searchParams.set('entry', word);
+  url.searchParams.set('entry', w.word);
+  // A word sharing its spelling (homograph) also carries its id: the number can change.
+  if (w.homograph) url.searchParams.set('id', w.id);
+  else url.searchParams.delete('id');
   // replaceState, not pushState: moving between words shouldn't fill up the browser's Back history.
   history.replaceState(null, '', url);
 }
@@ -251,7 +357,7 @@ function closeJumpList(){
 
 function jumpItemHtml(w, i){
   return `<div class="jump-item${w.is_hidden ? ' is-hidden' : ''}${w.is_complete ? ' is-complete' : ''}" data-i="${i}">`
-    + `<span class="jump-word">${escapeHtml(w.word)}</span><span class="jump-iast">${escapeHtml(w.iast || '')}</span></div>`;
+    + `<span class="jump-word">${headwordHtml(w.word, w.homograph)}</span><span class="jump-iast">${escapeHtml(w.iast || '')}</span></div>`;
 }
 
 function renderJumpList(){
@@ -375,10 +481,11 @@ async function openWord(fetchDetail){
   const token = ++wordLoadToken;
   try {
     const detail = await fetchDetail();
-    const data = await fetchOccPage(detail.id, 1);
+    const [data, locked] = await Promise.all([fetchOccPage(detail.id, 1), fetchLocked(detail.id)]);
     if (token !== wordLoadToken) return;
     currentWord = detail;
     setOccPage(data);
+    setLocked(locked);
     currentOccId = null;
     contextEdit = null;
     renderWord();
@@ -394,17 +501,21 @@ async function openWord(fetchDetail){
 // come first, so the hidden ones fill the last pages. The counts that the heading, the complete
 // button and duplicate entry need come with every page, computed over all the occurrences.
 const fetchOccPage = (wordId, page) => apiJson(`/api/words/${wordId}/occurrences?page=${page}`);
+// Locked occurrences are not in those pages: they are listed together above them, in the row order
+// of books_metadata.csv. Unlocking one moves it back down; locking moves it up.
+const fetchLocked = wordId => apiJson(`/api/words/${wordId}/occurrences/locked`);
 
 function setOccPage(data){
   occInfo = data;
   occs = data.items;
 }
 
-// Keeps occInfo's unlocked/missing counts right when one occurrence on the page changes in place.
-function occFlags(o){
-  return {unlocked: !o.is_hidden && !o.is_locked,
-          missing: !o.is_hidden && (o.grammar == null || o.meaning == null || o.specification == null)};
+function setLocked(data){
+  lockedOccs = data.items;
+  lockedTotal = data.total;
 }
+
+const findOcc = id => occs.find(o => o.id === id) || lockedOccs.find(o => o.id === id);
 
 let occPageToken = 0;
 async function goToOccPage(page){
@@ -434,7 +545,7 @@ async function goToOccPage(page){
 function renderOccPager(target){
   if (!target) return;
   if (!occInfo || occInfo.pages <= 1){ target.innerHTML = ''; target.hidden = true; return; }
-  const {page, pages, page_size: size, total} = occInfo;
+  const {page, pages, page_size: size, listed: total} = occInfo;
   const from = (page - 1) * size + 1, to = Math.min(total, page * size);
   target.hidden = false;
   target.innerHTML = `
@@ -455,10 +566,16 @@ function renderOccPager(target){
 const goToWordId = id => openWord(() => apiJson(`/api/words/${id}`));
 
 // ================= entry rendering =================
+// Star marks: what completing the word needs (the server's rule; see completionBlockers), and what
+// locking an occurrence needs.
+const reqMark = title => `<span class="req" title="${title}">*</span>`;
+const REQ_COMPLETE = reqMark('Required to mark the word complete');
+const REQ_LOCK = reqMark('Required to lock the occurrence');
 function renderWord(){
   if (!currentWord) return;
   const w = currentWord;
-  setEntryInUrl(w.word);
+  setEntryInUrl(w);
+  meaningDraftRow = false;
   entryWrap.innerHTML = '';
   const card = document.createElement('div');
   card.className = 'word-card' + (w.is_hidden ? ' word-hidden' : '');
@@ -466,27 +583,49 @@ function renderWord(){
     <button id="completeWordBtn" class="eye-btn complete-word-btn"></button>
     <button id="duplicateWordBtn" class="eye-btn duplicate-word-btn"></button>
     <button id="hideWordBtn" class="eye-btn hide-word-btn"></button>
-    <div class="word-index"></div>
-    <div class="word-display">${escapeHtml(w.word)}</div>
-    <div class="word-iast-row">
-      <span class="word-iast">${escapeHtml(w.iast || '')}</span>
-      <span class="derived-sign" title="derived from">&lt;</span>
-      <input id="derivedInput" class="derived-input" maxlength="500" spellcheck="false" autocomplete="off"
-             placeholder="Sanskrit, in IAST" aria-label="Derived from (Sanskrit, IAST)">
-    </div>
-    <div class="hidden-note word-hidden-note"></div>
-    <div class="complete-note word-complete-note"></div>
     <div class="word-nav">
       <button id="prevWordBtn" ${w.prev_id == null ? 'disabled' : ''}>◀ Previous</button>
       <button id="nextWordBtn" ${w.next_id == null ? 'disabled' : ''}>Next ▶</button>
     </div>
+    <div class="word-index"></div>
+    <div class="word-display">${headwordHtml(w.word, w.homograph)}</div>
+    <div class="word-iast-row">
+      <span class="req-field req-field-end"><input id="iastInput" class="derived-input word-iast" maxlength="500"
+             spellcheck="false" autocomplete="off" aria-label="IAST transliteration of the word">${REQ_COMPLETE}</span>
+      <span class="derived-sign" title="derived from">&lt;</span>
+      <span class="req-field"><input id="derivedInput" class="derived-input" maxlength="500" spellcheck="false"
+             autocomplete="off" placeholder="Sanskrit, in IAST" aria-label="Derived from (Sanskrit, IAST)">${REQ_COMPLETE}</span>
+    </div>
+    <div class="alt-forms-row">
+      <label for="altFormsInput" class="alt-forms-label">Alternative forms:</label>
+      <input id="altFormsInput" class="derived-input alt-forms-input" maxlength="2000" spellcheck="false" autocomplete="off">
+    </div>
+    <div class="alt-forms-row">
+      <label for="grammarInput" class="alt-forms-label">Grammar${REQ_COMPLETE}:</label>
+      <div id="grammarInput" class="derived-input grammar-input rt" aria-label="Grammar"></div>
+    </div>
+    <div class="meanings">
+      <table class="meanings-table">
+        <thead><tr><th class="meaning-no">#</th><th>Meanings${reqMark('At least one meaning is required to mark the word complete, and every meaning needs a locked occurrence')}</th><th class="meaning-xref-col"></th><th class="meaning-del-col"></th></tr></thead>
+        <tbody id="meaningsBody"></tbody>
+      </table>
+      <button type="button" id="addMeaningBtn" class="meaning-add">+ Add meaning</button>
+    </div>
+    <div id="lockedSection" class="locked-section">
+      <div class="occ-heading">
+        <span id="lockedHeadingText"></span>
+        <span class="occ-actions">
+          <button id="copyBtn" class="export-btn" title="Copy the dictionary entry to the clipboard">Copy dictionary entry</button>
+          <button id="exportBtn" class="export-btn" title="Download the dictionary entry of this word as a Word file">Export dictionary entry</button>
+        </span>
+      </div>
+      <div id="lockedList"></div>
+    </div>
+    <div class="hidden-note word-hidden-note"></div>
+    <div class="complete-note word-complete-note"></div>
     <div class="occ-section">
       <div class="occ-heading">
         <span id="occHeadingText"></span>
-        <span class="occ-actions">
-          <button id="copyBtn" class="export-btn" title="Copy the visible occurrences of this word to the clipboard">Copy</button>
-          <button id="exportBtn" class="export-btn" title="Download the visible occurrences of this word as a text file">Export</button>
-        </span>
       </div>
       <div id="occPagerTop" class="occ-pager" hidden></div>
       <div id="occList"></div>
@@ -505,10 +644,14 @@ function renderWord(){
   card.querySelector('#exportBtn').addEventListener('click', exportCurrentWord);
   card.querySelector('#copyBtn').addEventListener('click', copyCurrentWord);
   wireDerivedInput(card.querySelector('#derivedInput'));
+  wireIastInput(card.querySelector('#iastInput'));
+  makeRich(card.querySelector('#grammarInput'));
+  Object.keys(WORD_ROWS).forEach(field => wireWordRow(field, card.querySelector('#' + WORD_ROWS[field].input)));
+  card.querySelector('#addMeaningBtn').addEventListener('click', addMeaningRow);
 
   updateWordHiddenUI();
   renderOccList();
-  const first = occs.find(o => !o.is_hidden);
+  const first = occs.find(o => !o.is_hidden) || lockedOccs[0];
   if (first){
     selectOccurrence(first);
   } else {
@@ -544,6 +687,13 @@ async function refreshWordCounts(){
   if (currentWord !== w) return;
   w.total = fresh.total;
   w.hidden_total = fresh.hidden_total;
+  // Hiding or adding a word of the same spelling can change this word's homograph number.
+  if ((w.homograph ?? null) !== (fresh.homograph ?? null)){
+    w.homograph = fresh.homograph;
+    const disp = entryWrap.querySelector('.word-display');
+    if (disp) disp.innerHTML = headwordHtml(w.word, w.homograph);
+    setEntryInUrl(w);
+  }
   // A word created next to this one (duplicate entry) changes the neighbours too.
   w.prev_id = fresh.prev_id;
   w.next_id = fresh.next_id;
@@ -574,15 +724,16 @@ function hideWordLockReason(){
 
 function updateOccLocks(){
   const reason = occLockReason();
-  document.querySelectorAll('#occList .occ-row').forEach(row => {
-    const occ = occs.find(o => String(o.id) === row.dataset.id);
+  document.querySelectorAll('#occList .occ-row, #lockedList .occ-row').forEach(row => {
+    const occ = findOcc(Number(row.dataset.id));
     if (!occ) return;
-    setEyeButton(row.querySelector('.occ-eye'), occ.is_hidden, 'occurrence', reason);
+    const eye = row.querySelector('.occ-eye');
+    if (eye) setEyeButton(eye, occ.is_hidden, 'occurrence', reason);
     setContextButtons(row, occ);
   });
 }
 
-// Why this occurrence's context/grammar/meaning can't be edited or (un)locked right now, if anything.
+// Why this occurrence's context/meaning/specification can't be edited or (un)locked right now, if anything.
 function contextFrozenReason(occ){
   const reason = occLockReason();
   if (reason) return reason;
@@ -590,34 +741,53 @@ function contextFrozenReason(occ){
 }
 
 function setContextButtons(row, occ){
-  const editBtn = row.querySelector('.occ-edit');
+  const editBtn = row.querySelector('.occ-edit');   // none on a locked row: unlock it to edit
   const lockBtn = row.querySelector('.occ-lock');
-  if (!editBtn || !lockBtn) return;
+  if (!lockBtn) return;
   const frozen = contextFrozenReason(occ);
   const editing = contextEdit && contextEdit.occId === occ.id;
   const noRole = ' (your role cannot change this)';
 
-  editBtn.innerHTML = PENCIL_ICON;
-  editBtn.disabled = !canEdit || !!frozen || occ.is_locked || editing;
-  editBtn.title = !canEdit ? 'Edit context, grammar, meaning and specification' + noRole
-    : frozen || (occ.is_locked ? 'Locked; unlock it to edit'
-    : editing ? 'Editing below' : 'Edit the context (paste the relevant text from "View Page Text"), grammar, meaning and specification');
+  if (editBtn){
+    editBtn.innerHTML = PENCIL_ICON;
+    editBtn.disabled = !canEdit || !!frozen || occ.is_locked || editing;
+    editBtn.title = !canEdit ? 'Edit context, meaning and specification' + noRole
+      : frozen || (occ.is_locked ? 'Locked; unlock it to edit'
+      : editing ? 'Editing below' : 'Edit the context (paste the relevant text from "View Page Text"), meaning and specification');
+  }
 
+  // Locking needs a meaning chosen and a specification (the server checks too); unlocking doesn't.
+  const missing = occ.is_locked ? [] : [occ.meaning_id == null && 'a meaning', occ.specification == null && 'a specification']
+    .filter(Boolean);
   lockBtn.innerHTML = occ.is_locked ? LOCK_ICON : UNLOCK_ICON;
   lockBtn.classList.toggle('is-on', !!occ.is_locked);
-  lockBtn.disabled = !canEdit || !!frozen || editing;
+  lockBtn.disabled = !canEdit || !!frozen || editing || missing.length > 0;
   lockBtn.title = !canEdit ? (occ.is_locked ? 'Locked' : 'Not locked') + noRole
     : frozen || (editing ? 'Save or cancel the edit first'
-    : occ.is_locked ? 'Locked — click to unlock this occurrence for editing'
-    : 'Click to lock the context, grammar, meaning and specification' + (occ.context == null ? ' (accepts the OCR line as the context)' : ''));
+    : missing.length ? `Needs ${missing.join(' and ')} before it can be locked (use the pencil)`
+    : occ.is_locked ? 'Locked — click to unlock it; it moves back down to the occurrences for editing'
+    : 'Click to lock the context, meaning and specification; it moves up to the locked occurrences'
+      + (occ.context == null ? ' (accepts the OCR line as the context)' : ''));
 }
 
-// A word can only be completed once it has its derived-from IAST and every visible occurrence is
-// locked and has grammar, meaning and specification (counted over all pages, by the server).
+// What still stops the word from being completed (the server checks the same; the fields involved
+// are marked with a star): the Prakrit IAST, the Sanskrit (derived-from) IAST, the grammar, at least
+// one meaning, at least one locked occurrence, and every meaning chosen by a locked occurrence.
 function completionBlockers(){
-  return {noDerived: !currentWord || currentWord.derivedfrom_iast == null,
-          unlocked: occInfo ? occInfo.unlocked : 0,
-          missing: occInfo ? occInfo.missing : 0};
+  const w = currentWord;
+  if (!w) return [];
+  const meanings = w.meanings || [];
+  const locked = occInfo ? occInfo.locked : 0;
+  // lockedOccs holds every locked occurrence unless the server capped the list; then leave it to the server.
+  const unused = lockedOccs.length < lockedTotal ? []
+    : meanings.filter(m => !lockedOccs.some(o => o.meaning_id === m.id)).map(m => m.number);
+  return [!w.iast && 'The Prakrit IAST is empty',
+          w.derivedfrom_iast == null && 'The Sanskrit (derived-from) IAST is empty',
+          w.grammar == null && 'The grammar is empty',
+          !meanings.length && 'The word has no meanings',
+          !locked && 'No occurrence is locked',
+          unused.length && `Meaning${unused.length > 1 ? 's' : ''} ${unused.join(', ')} ${unused.length > 1 ? 'have' : 'has'} no locked occurrence`]
+    .filter(Boolean);
 }
 
 function updateWordCompleteUI(){
@@ -628,17 +798,13 @@ function updateWordCompleteUI(){
   const btn = card.querySelector('#completeWordBtn');
   btn.innerHTML = w.is_complete ? TICK_FILLED_ICON : TICK_ICON;
   const hiddenLock = w.is_hidden && !w.is_complete;
-  const {noDerived, unlocked, missing} = w.is_complete ? {} : completionBlockers();
-  const blockers = [noDerived && 'The derived-from IAST is empty',
-                    unlocked && `${unlocked} visible occurrence${unlocked === 1 ? ' is' : 's are'} not locked`,
-                    missing && `${missing} visible occurrence${missing === 1 ? ' is' : 's are'} missing grammar, meaning or specification`]
-    .filter(Boolean).join('; ');
+  const blockers = w.is_complete ? '' : completionBlockers().join('; ');
   btn.disabled = !canComplete || hiddenLock || !!blockers;
   btn.title = !canComplete
     ? (w.is_complete ? 'This word is marked complete' : 'This word is not yet complete') + ' (only a chief editor or admin can complete or reopen words)'
     : hiddenLock ? 'This word is hidden; unhide it before marking it complete'
     : blockers ? `${blockers}. Fix this before marking the word complete`
-    : (w.is_complete ? 'Marked complete — click to reopen this word' : 'Click to mark this word as complete (all its occurrences are done)');
+    : (w.is_complete ? 'Marked complete — click to reopen this word' : 'Click to mark this word as complete');
   btn.classList.toggle('is-on', !!w.is_complete);
   card.querySelector('.word-complete-note').innerHTML = w.is_complete ? completeNote(w.completed_by_name, w.completed_at) : '';
   setEyeButton(card.querySelector('#hideWordBtn'), w.is_hidden, 'word', hideWordLockReason());
@@ -646,6 +812,9 @@ function updateWordCompleteUI(){
   updateExportButtons();
   updateOccLocks();
   updateDerivedUI();
+  updateIastUI();
+  Object.keys(WORD_ROWS).forEach(updateWordRowUI);
+  renderMeanings();
 }
 
 function applyWordComplete(id, change){
@@ -666,8 +835,7 @@ function applyWordComplete(id, change){
 async function toggleWordComplete(){
   if (!canComplete || !currentWord) return;
   if (!currentWord.is_complete){
-    const {noDerived, unlocked, missing} = completionBlockers();
-    if (currentWord.is_hidden || noDerived || unlocked || missing) return;
+    if (currentWord.is_hidden || completionBlockers().length) return;
   }
   const w = currentWord;
   try {
@@ -736,6 +904,339 @@ function applyWordDerived(id, value){
   return true;
 }
 
+// ================= alternative forms and grammar =================
+// Rows below the IAST: free text belonging to the headword. Saved on blur or Enter, only if it
+// changed; Esc reverts. Same freeze as derived-from. Grammar is one per word (not per occurrence)
+// and is needed to complete the word.
+const WORD_ROWS = {
+  alternative_forms: {input: 'altFormsInput', path: 'alternative-forms', kind: 'word_alternative_forms',
+    name: 'alternative forms', placeholder: 'Other Devanagari spellings',
+    hint: 'Other Devanagari spellings this word occurs in'},
+  grammar: {input: 'grammarInput', path: 'grammar', kind: 'word_grammar', completes: true,
+    name: 'grammar', placeholder: 'e.g. m., f., n., adj., pres. 3sg',
+    hint: 'The grammar of this word, one for all its occurrences; needed to complete the word'},
+};
+
+function updateWordRowUI(field){
+  const f = WORD_ROWS[field];
+  const input = el(f.input);
+  const w = currentWord;
+  if (!input || !w) return;
+  const reason = derivedLockReason().replace('what it derives from', 'its ' + f.name);
+  input.readOnly = !canEdit || !!reason;
+  input.placeholder = input.readOnly ? '—' : f.placeholder;
+  input.title = !canEdit ? `${f.hint} (your role cannot change this)`
+    : reason || `${f.hint}. Enter saves, Esc reverts`;
+  if (document.activeElement !== input) input.value = w[field] ?? '';
+}
+
+function wireWordRow(field, input){
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter'){ e.preventDefault(); input.blur(); }
+    if (e.key === 'Escape'){ e.preventDefault(); input.value = currentWord[field] ?? ''; input.blur(); }
+  });
+  input.addEventListener('blur', () => saveWordRow(field));
+}
+
+async function saveWordRow(field){
+  const f = WORD_ROWS[field];
+  const input = el(f.input);
+  const w = currentWord;
+  if (!input || !w) return;
+  const value = collapseSpaces(input.value);
+  if (input.readOnly || value === (w[field] ?? '')){ updateWordRowUI(field); return; }
+  try {
+    const r = await apiJson(`/api/words/${w.id}/${f.path}`, {method: 'PUT', body: JSON.stringify({[field]: value})});
+    applyWordRow(w.id, field, r[field]);
+    updateStatus(r[field] ? `Saved the ${f.name} of ${w.word}: ${richPlain(r[field])}` : `Cleared the ${f.name} of ${w.word}`);
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus(`Could not save the ${f.name}: ` + err.message, true);
+    updateWordRowUI(field);
+  }
+}
+
+function applyWordRow(id, field, value){
+  if (!currentWord || currentWord.id !== id) return false;
+  currentWord[field] = value;
+  if (WORD_ROWS[field].completes) updateWordCompleteUI();   // also refreshes the rows
+  else updateWordRowUI(field);
+  return true;
+}
+
+// ================= the word's numbered meanings =================
+// A table under the grammar: number and meaning text per row. It starts with one empty row; "Add
+// meaning" opens the next one. A row saves on blur or Enter (Esc reverts); clearing a row deletes it,
+// which the server allows only while no occurrence uses it (the rows after it then renumber).
+// Occurrences pick one of these meanings in their editor. Same freeze as derived-from.
+let meaningDraftRow = false;   // an "Add meaning" row not saved yet
+let meaningsStale = false;     // a re-render was skipped while the user typed in the table
+
+const meaningLabel = id => {
+  const m = currentWord && (currentWord.meanings || []).find(x => x.id === id);
+  return m ? `${m.number}. ${m.meaning}` : null;
+};
+
+function meaningsFrozen(){
+  return !canEdit ? 'Meanings (your role cannot change these)'
+    : derivedLockReason().replace('what it derives from', 'its meanings');
+}
+
+function renderMeanings(){
+  const body = el('meaningsBody');
+  if (!body || !currentWord) return;
+  if (body.contains(document.activeElement)){ meaningsStale = true; return; }   // don't disturb typing
+  meaningsStale = false;
+  const list = currentWord.meanings || [];
+  const frozen = meaningsFrozen();
+  // One empty row to start with, or the row "Add meaning" opened.
+  const draft = !frozen && (meaningDraftRow || !list.length);
+  body.innerHTML = list.map(m => `
+      <tr data-id="${m.id}">
+        <td class="meaning-no">${m.number}</td>
+        <td><div class="meaning-input rt" aria-label="Meaning ${m.number}"></div>${crossrefChips(m, frozen)}</td>
+        <td class="meaning-xref-col">${canEdit ? `<button type="button" class="meaning-xref-add">Add cross-ref</button>` : ''}</td>
+        <td class="meaning-del-col"><button type="button" class="meaning-del" aria-label="Delete meaning ${m.number}">×</button></td>
+      </tr>`).join('')
+    + (draft ? `
+      <tr data-id="">
+        <td class="meaning-no">${list.length + 1}</td>
+        <td><div class="meaning-input rt" aria-label="Meaning ${list.length + 1}" data-placeholder="Meaning ${list.length + 1}"></div></td>
+        <td class="meaning-xref-col"></td>
+        <td class="meaning-del-col"></td>
+      </tr>` : '')
+    + (!list.length && !draft ? '<tr><td class="meaning-no">—</td><td class="meaning-none">No meanings yet</td><td></td><td></td></tr>' : '');
+  body.querySelectorAll('tr[data-id]').forEach(tr => {
+    const id = tr.dataset.id ? Number(tr.dataset.id) : null;
+    const m = list.find(x => x.id === id);
+    const input = makeRich(tr.querySelector('.meaning-input'));
+    input.value = m ? m.meaning : '';
+    input.readOnly = !!frozen;
+    input.title = frozen || 'Enter saves, Esc reverts; clear the text to delete this meaning';
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter'){ e.preventDefault(); input.blur(); }
+      if (e.key === 'Escape'){ e.preventDefault(); input.value = m ? m.meaning : ''; input.blur(); }
+    });
+    input.addEventListener('blur', () => saveMeaning(id, input));
+    const del = tr.querySelector('.meaning-del');
+    if (del){
+      const used = m.occ_count;
+      del.disabled = !!frozen || used > 0;
+      del.title = frozen || (used ? `Used by ${used} occurrence${used === 1 ? '' : 's'}; choose another meaning for ${used === 1 ? 'it' : 'them'} first`
+                                  : `Delete meaning ${m.number}`);
+      del.addEventListener('mousedown', e => e.preventDefault());   // keep a focused row from saving first
+      del.addEventListener('click', () => deleteMeaning(m));
+    }
+    const xadd = tr.querySelector('.meaning-xref-add');
+    if (xadd){
+      xadd.disabled = !!frozen;
+      xadd.title = frozen || `Add a cross-reference (e.g. to another book) for meaning ${m.number}`;
+      xadd.addEventListener('mousedown', e => e.preventDefault());
+      xadd.addEventListener('click', () => openCrossref(m));
+    }
+    tr.querySelectorAll('.xref-del').forEach(b => {
+      const x = m.crossrefs.find(c => c.id === Number(b.dataset.id));
+      b.addEventListener('mousedown', e => e.preventDefault());
+      b.addEventListener('click', () => deleteCrossref(m, x));
+    });
+  });
+  const add = el('addMeaningBtn');
+  add.hidden = !canEdit;
+  add.disabled = !!frozen || draft;
+  add.title = frozen || (draft ? 'Fill in the empty row first' : `Add meaning ${list.length + 1}`);
+}
+
+function addMeaningRow(){
+  if (meaningsFrozen()) return;
+  meaningDraftRow = true;
+  renderMeanings();
+  const inputs = document.querySelectorAll('#meaningsBody .meaning-input');
+  if (inputs.length) inputs[inputs.length - 1].focus();
+}
+
+async function saveMeaning(id, input){
+  const w = currentWord;
+  if (!w || input.readOnly) return;
+  const value = collapseSpaces(input.value);
+  const m = id && (w.meanings || []).find(x => x.id === id);
+  try {
+    if (!m){                                   // the empty row
+      if (!value){ meaningDraftRow = false; setTimeout(renderMeanings); return; }
+      const r = await apiJson(`/api/words/${w.id}/meanings`, {method: 'POST', body: JSON.stringify({meaning: value})});
+      meaningDraftRow = false;
+      applyWordMeanings(w.id, r.meanings);
+      updateStatus(`Added meaning ${r.meanings.length} of ${w.word}: ${richPlain(value)}`);
+    } else if (!value){                         // cleared: delete it
+      if (m.occ_count){
+        updateStatus(`Meaning ${m.number} is used by ${m.occ_count} occurrence(s); choose another meaning for them first`, true);
+        setTimeout(renderMeanings);
+        return;
+      }
+      await deleteMeaning(m);
+    } else if (value !== m.meaning){
+      const r = await apiJson(`/api/meanings/${m.id}`, {method: 'PUT', body: JSON.stringify({meaning: value})});
+      applyWordMeanings(w.id, r.meanings);
+      updateStatus(`Saved meaning ${m.number} of ${w.word}: ${richPlain(value)}`);
+    } else if (meaningsStale){
+      setTimeout(renderMeanings);
+    }
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus('Could not save the meaning: ' + err.message, true);
+    setTimeout(renderMeanings);
+  }
+}
+
+async function deleteMeaning(m){
+  const w = currentWord;
+  if (!w || meaningsFrozen() || m.occ_count) return;
+  const n = (m.crossrefs || []).length;
+  if (n && !confirm(`Delete meaning ${m.number} and its ${n} cross-reference${n === 1 ? '' : 's'}?`)) return;
+  try {
+    const r = await apiJson(`/api/meanings/${m.id}`, {method: 'DELETE'});
+    applyWordMeanings(w.id, r.meanings);
+    updateStatus(`Deleted meaning ${m.number} of ${w.word}`);
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus('Could not delete the meaning: ' + err.message, true);
+  }
+}
+
+function applyWordMeanings(id, meanings){
+  if (!currentWord || currentWord.id !== id) return false;
+  currentWord.meanings = meanings;
+  // The blur that triggered a save has moved focus out already, so this re-renders the table.
+  setTimeout(() => { updateWordCompleteUI(); renderOccList(); });
+  return true;
+}
+
+// Keeps the meanings' usage counts right when an occurrence's chosen meaning changes in place.
+function countMeaningUse(beforeId, afterId){
+  if (beforeId === afterId || !currentWord) return;
+  for (const m of currentWord.meanings || []){
+    if (m.id === beforeId) m.occ_count--;
+    if (m.id === afterId) m.occ_count++;
+  }
+  renderMeanings();
+}
+
+// ================= cross-references of a meaning =================
+// Optional free text (e.g. a reference to another book), any number per meaning. "Add cross-ref"
+// next to a meaning opens a small pop-up; the saved ones show under the meaning as "cf." chips, each
+// with × to remove it. Same rights and freeze as the meanings.
+let xrefMeaning = null;   // the meaning the pop-up adds to
+const xrefOverlay = el('xrefOverlay'), xrefInput = el('xrefInput');
+
+function crossrefChips(m, frozen){
+  const list = m.crossrefs || [];
+  if (!list.length) return '';
+  return `<div class="xrefs" title="Cross-references of meaning ${m.number}">` + list.map(x =>
+    `<span class="xref">${/^cf\b/i.test(x.crossref) ? '' : 'cf. '}${escapeHtml(x.crossref)}${canEdit && !frozen
+      ? `<button type="button" class="xref-del" data-id="${x.id}" aria-label="Remove this cross-reference" title="Remove this cross-reference">×</button>` : ''}</span>`
+  ).join('') + '</div>';
+}
+
+function openCrossref(m){
+  if (meaningsFrozen()) return;
+  xrefMeaning = m;
+  el('xrefIntro').innerHTML = `For meaning ${m.number} of <span class="dup-word">${escapeHtml(currentWord.word)}</span>: `
+    + `<i>${m.meaning}</i>`;   // stored rich text: only <b>/<i> and escaped text
+  xrefInput.value = '';
+  xrefOverlay.hidden = false;
+  xrefInput.focus();
+}
+
+function closeCrossref(){
+  xrefOverlay.hidden = true;
+  xrefMeaning = null;
+}
+
+async function saveCrossref(){
+  const m = xrefMeaning, w = currentWord;
+  const value = collapseSpaces(xrefInput.value);
+  if (!m || !w || !value){ xrefInput.focus(); return; }
+  try {
+    const r = await apiJson(`/api/meanings/${m.id}/crossrefs`, {method: 'POST', body: JSON.stringify({crossref: value})});
+    closeCrossref();
+    applyWordMeanings(w.id, r.meanings);
+    updateStatus(`Cross-reference added to meaning ${m.number} of ${w.word}: ${value}`);
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus('Could not add the cross-reference: ' + err.message, true);
+  }
+}
+
+async function deleteCrossref(m, x){
+  const w = currentWord;
+  if (!w || !x || meaningsFrozen()) return;
+  if (!confirm(`Remove the cross-reference "${x.crossref}" from meaning ${m.number}?`)) return;
+  try {
+    const r = await apiJson(`/api/crossrefs/${x.id}`, {method: 'DELETE'});
+    applyWordMeanings(w.id, r.meanings);
+    updateStatus(`Cross-reference removed from meaning ${m.number} of ${w.word}`);
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus('Could not remove the cross-reference: ' + err.message, true);
+  }
+}
+
+el('xrefForm').addEventListener('submit', e => { e.preventDefault(); saveCrossref(); });
+el('xrefCancel').addEventListener('click', closeCrossref);
+xrefOverlay.addEventListener('mousedown', e => { if (e.target === xrefOverlay) closeCrossref(); });
+xrefOverlay.addEventListener('keydown', e => { if (e.key === 'Escape'){ e.preventDefault(); closeCrossref(); } });
+
+// ================= the word's IAST =================
+// Generated from the Devanagari; editors may correct it in place (same freeze as derived-from).
+// Saved on blur or Enter, only if it changed; Esc reverts. Clearing it restores the generated IAST.
+function updateIastUI(){
+  const input = el('iastInput');
+  const w = currentWord;
+  if (!input || !w) return;
+  const reason = derivedLockReason().replace('what it derives from', 'its IAST');
+  input.readOnly = !canEdit || !!reason;
+  input.placeholder = input.readOnly ? '' : 'IAST';
+  const edited = w.iast_edited_at
+    ? `Corrected by ${w.iast_edited_by_name || 'unknown'}${formatWhen(w.iast_edited_at) ? ' · ' + formatWhen(w.iast_edited_at) : ''}`
+    : 'Generated from the Devanagari';
+  input.title = `IAST. ${edited}.`
+    + (!canEdit ? '' : reason ? ` ${reason}.` : ' Enter saves, Esc reverts; clear it to restore the generated IAST.');
+  input.classList.toggle('is-edited', !!w.iast_edited_at);
+  if (document.activeElement !== input) input.value = w.iast ?? '';
+}
+
+function wireIastInput(input){
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter'){ e.preventDefault(); input.blur(); }
+    if (e.key === 'Escape'){ e.preventDefault(); input.value = currentWord.iast ?? ''; input.blur(); }
+  });
+  input.addEventListener('blur', saveIast);
+}
+
+async function saveIast(){
+  const input = el('iastInput');
+  const w = currentWord;
+  if (!input || !w) return;
+  const value = collapseSpaces(input.value);
+  if (input.readOnly || value === (w.iast ?? '')){ updateIastUI(); return; }
+  try {
+    const r = await apiJson(`/api/words/${w.id}/iast`, {method: 'PUT', body: JSON.stringify({iast: value})});
+    applyWordIast(w.id, r);
+    updateStatus(r.iast_edited_at ? `Saved the IAST of ${w.word}: ${r.iast}` : `Restored the generated IAST of ${w.word}: ${r.iast}`);
+  } catch(err){
+    if (!(err instanceof AuthError)) updateStatus('Could not save the IAST: ' + err.message, true);
+    updateIastUI();
+  }
+}
+
+function applyWordIast(id, change){
+  jumpItems.forEach((w, i) => {
+    if (w.id !== id) return;
+    w.iast = change.iast;
+    const span = jumpList.querySelector(`.jump-item[data-i="${i}"] .jump-iast`);
+    if (span) span.textContent = change.iast || '';
+  });
+  if (!currentWord || currentWord.id !== id) return false;
+  Object.assign(currentWord, {iast: change.iast, iast_edited_at: change.iast_edited_at,
+                              iast_edited_by_name: change.iast_edited_by_name});
+  updateIastUI();
+  return true;
+}
+
 // ================= duplicate entry (copy the occurrences to another headword) =================
 // For a compound like सूर्यचन्द्र that also attests its member चन्द्र: the overlay copies the word's
 // visible occurrences to the headword typed in (Devanagari, or IAST converted by the server). The
@@ -767,8 +1268,13 @@ function openDuplicate(){
   const visible = occInfo ? occInfo.visible : 0;
   el('dupIntro').innerHTML = `Copies the ${visible.toLocaleString()} visible occurrence${visible === 1 ? '' : 's'} of `
     + `<span class="dup-word">${escapeHtml(dupSource.word)}</span>${dupSource.iast ? ` (<i>${escapeHtml(dupSource.iast)}</i>)` : ''}`
-    + ' to the headword below. A new headword is added to the dictionary in its alphabetical place.';
+    + ' to the headword below. A new headword is added to the dictionary in its alphabetical place,'
+    + ' even when the spelling exists (then numbered, e.g. जय²), unless you merge it into the existing one.';
   dupInput.value = dupSource.word;
+  dupMerge.checked = false;
+  dupMergeRow.hidden = true;
+  dupTarget.hidden = true;
+  dupTarget.innerHTML = '';
   dupPlan = null;
   dupSaveBtn.disabled = true;
   dupPreviewEl.className = 'dup-preview';
@@ -776,6 +1282,7 @@ function openDuplicate(){
   dupOverlay.hidden = false;
   dupInput.focus();
   dupInput.select();
+  refreshDuplicatePreview();   // the word's own spelling is a valid choice too (a separate homograph)
 }
 
 function closeDuplicate(){
@@ -793,7 +1300,9 @@ async function refreshDuplicatePreview(){
   dupSaveBtn.disabled = true;
   if (!dupSource) return;
   try {
-    const plan = await apiJson(`/api/words/${dupSource.id}/duplicate-preview?word=${encodeURIComponent(text)}`);
+    const {merge, target_id} = dupChoice();
+    const plan = await apiJson(`/api/words/${dupSource.id}/duplicate-preview?word=${encodeURIComponent(text)}`
+      + `&merge=${merge}` + (target_id ? `&target_id=${target_id}` : ''));
     if (seq !== dupSeq) return;
     dupPlan = plan;
     renderDuplicatePreview(plan, text);
@@ -809,27 +1318,74 @@ function renderDuplicatePreview(p, typed){
     ? `<span class="dup-word">${escapeHtml(p.word)}</span>${p.iast ? ` <i>${escapeHtml(p.iast)}</i>` : ''}`
       + (p.word !== typed ? ' <span class="dup-converted">(converted from IAST)</span>' : '')
     : '';
-  const n = k => `${k.toLocaleString()} occurrence${k === 1 ? '' : 's'}`;
-  let body;
-  if (p.problem) body = escapeHtml(p.problem);
-  else if (!p.exists) body = `New word: ${n(p.to_add)} will be copied to it.`;
-  else body = `Already in the dictionary (${n(p.target_occurrence_count)}): `
-    + `${n(p.to_add)} will be added` + (p.already_there ? `, ${p.already_there.toLocaleString()} already there.` : '.');
+  renderMergeChoice(p);
   dupPreviewEl.className = 'dup-preview' + (p.problem ? ' is-problem' : '');
-  dupPreviewEl.innerHTML = (head ? head + '<br>' : '') + body;
+  dupPreviewEl.innerHTML = (head ? head + '<br>' : '') + duplicateSummary(p);
   dupSaveBtn.disabled = !!p.problem;
 }
+
+// ---- merge choice: "Merge into the existing <word>" (unticked by default) and, when the spelling
+// has several words, which one. Unticked, a separate word is made (a homograph when the spelling exists).
+const dupMergeRow = el('dupMergeRow'), dupMerge = el('dupMerge'), dupTarget = el('dupTarget');
+
+function dupChoice(){
+  const merge = !dupMergeRow.hidden && !dupMerge.disabled && dupMerge.checked;
+  return {merge, target_id: merge && !dupTarget.hidden && dupTarget.value ? Number(dupTarget.value) : null};
+}
+
+function renderMergeChoice(p){
+  const candidates = (p.existing || []).filter(e => e.id !== dupSource.id);
+  // Shown whenever the spelling exists. Disabled when the only word with it is this word itself
+  // (keeping its spelling): merging it into itself would do nothing.
+  dupMergeRow.hidden = !(p.existing || []).length;
+  dupMerge.disabled = !candidates.length;
+  if (!candidates.length) dupMerge.checked = false;
+  const word = `<span class="dup-word">${escapeHtml(p.word || '')}</span>`;
+  el('dupMergeLabel').innerHTML = !candidates.length
+    ? `Merge into the existing ${word} <span class="dup-merge-note">(nothing to merge into: this is the only ${word})</span>`
+    : `Merge into the existing ${word}` + (candidates.length > 1 ? ` (${candidates.length} words have this spelling)` : '');
+  dupMergeRow.title = candidates.length ? '' : 'This word is the only one with this spelling, so it can only be duplicated as a separate word';
+  const several = dupMerge.checked && candidates.length > 1;
+  if (several){
+    const keep = dupTarget.value;
+    dupTarget.innerHTML = '<option value="">Choose which one…</option>' + candidates.map(e =>
+      `<option value="${e.id}">${escapeHtml(headwordText(p.word, e.homograph))}${e.is_hidden ? ' (hidden)' : ''}`
+      + ` · ${e.occ_count.toLocaleString()} occurrence${e.occ_count === 1 ? '' : 's'}`
+      + (e.first_meaning ? ` · ${escapeHtml(e.first_meaning)}` : '') + '</option>').join('');
+    if (candidates.some(e => String(e.id) === keep)) dupTarget.value = keep;
+  }
+  dupTarget.hidden = !several;
+}
+
+function duplicateSummary(p){
+  const n = k => `${k.toLocaleString()} occurrence${k === 1 ? '' : 's'}`;
+  if (p.problem) return escapeHtml(p.problem);
+  if (!p.merge){
+    return p.exists
+      ? `A separate word <span class="dup-word">${headwordHtml(p.word, p.new_homograph)}</span> will be made `
+        + `(tick the box to merge into the existing one instead): ${n(p.to_add)} will be copied to it.`
+      : `New word: ${n(p.to_add)} will be copied to it.`;
+  }
+  return `Merging into <span class="dup-word">${headwordHtml(p.word, p.target_homograph)}</span> `
+    + `(${n(p.target_occurrence_count)}): ${n(p.to_add)} will be added`
+    + (p.already_there ? `, ${p.already_there.toLocaleString()} already there.` : '.');
+}
+
+dupMerge.addEventListener('change', () => { clearTimeout(dupTimer); refreshDuplicatePreview(); });
+dupTarget.addEventListener('change', () => { clearTimeout(dupTimer); refreshDuplicatePreview(); });
 
 async function saveDuplicate(){
   if (!dupSource || !dupPlan || dupPlan.problem) return;
   const src = dupSource;
   dupSaveBtn.disabled = true;
   try {
-    const r = await apiJson(`/api/words/${src.id}/duplicate`, {method: 'POST', body: JSON.stringify({word: dupInput.value})});
+    const r = await apiJson(`/api/words/${src.id}/duplicate`, {method: 'POST',
+      body: JSON.stringify({word: dupInput.value, ...dupChoice()})});
     closeDuplicate();
+    const name = headwordText(r.word, r.homograph);
     const msg = r.created
-      ? `Created "${r.word}" with ${r.added} occurrence${r.added === 1 ? '' : 's'} copied from "${src.word}"`
-      : `Added ${r.added} occurrence${r.added === 1 ? '' : 's'} of "${src.word}" to "${r.word}"`
+      ? `Created "${name}" with ${r.added} occurrence${r.added === 1 ? '' : 's'} copied from "${src.word}"`
+      : `Added ${r.added} occurrence${r.added === 1 ? '' : 's'} of "${src.word}" to "${name}"`
         + (r.already_there ? ` (${r.already_there} already there)` : '');
     await openWord(async () => r);
     updateStatus(msg);
@@ -860,8 +1416,8 @@ function updateExportButtons(){
   const w = currentWord;
   const reason = !w ? '' : w.is_hidden ? 'This word is hidden; it cannot be copied or exported'
     : !w.is_complete ? 'Only completed words can be copied or exported; mark this word complete first' : '';
-  [['copyBtn', 'Copy the visible occurrences of this word to the clipboard'],
-   ['exportBtn', 'Download the visible occurrences of this word as a text file']].forEach(([id, title]) => {
+  [['copyBtn', 'Copy the dictionary entry to the clipboard'],
+   ['exportBtn', 'Download the dictionary entry of this word as a Word file']].forEach(([id, title]) => {
     const btn = el(id);
     if (!btn) return;
     btn.disabled = !w || !!reason;
@@ -883,9 +1439,9 @@ function updateWordHiddenUI(){
 function renderOccList(){
   const occList = el('occList');
   if (!occList || !occInfo) return;
-  const {visible: visibleCount, hidden: hiddenCount} = occInfo;
+  const {unlocked: openCount, hidden: hiddenCount} = occInfo;
   el('occHeadingText').textContent =
-    `Occurrences (${visibleCount.toLocaleString()})` + (hiddenCount ? ` · ${hiddenCount.toLocaleString()} hidden` : '');
+    `Occurrences (${openCount.toLocaleString()})` + (hiddenCount ? ` · ${hiddenCount.toLocaleString()} hidden` : '');
   renderOccPager(el('occPagerTop'));
   renderOccPager(el('occPagerBottom'));
   const scrollTop = entryWrap.scrollTop;   // re-renders (e.g. live updates) shouldn't jump the list
@@ -893,73 +1449,87 @@ function renderOccList(){
   const act = document.activeElement;
   const focused = act && act.classList.contains('ctx-input')
     ? {field: act.dataset.field, start: act.selectionStart, end: act.selectionEnd} : null;
+  renderLockedList();
   occList.innerHTML = '';
   if (occs.length === 0){
-    occList.innerHTML = `<div class="placeholder" style="height:auto;padding:16px;color:var(--muted);font-size:13px;">No occurrences recorded for this entry.</div>`;
+    const text = occInfo.total ? 'All occurrences of this entry are locked.' : 'No occurrences recorded for this entry.';
+    occList.innerHTML = `<div class="placeholder" style="height:auto;padding:16px;color:var(--muted);font-size:13px;">${text}</div>`;
+    entryWrap.scrollTop = scrollTop;
     return;
   }
-  occs.forEach(occ => {
-    const row = document.createElement('div');
-    row.className = 'occ-row' + (occ.is_hidden ? ' occ-hidden' : '') + (occ.id === currentOccId ? ' active' : '');
-    row.dataset.id = occ.id;
-    const dialect = occ.dialect ? `<span class="dialect">${escapeHtml(occ.dialect)}</span>` : '';
-    const citation = occ.citation_style
-      ? `<span class="cite" title="Citation style of this work">Mode of Reference: <b>${escapeHtml(occ.citation_style)}</b></span>` : '';
-    row.innerHTML = `
+  occs.forEach(occ => occList.appendChild(occRow(occ, focused)));
+  entryWrap.scrollTop = scrollTop;
+}
+
+// The locked occurrences, right below the meanings: read-only, each with its unlock button.
+function renderLockedList(){
+  const section = el('lockedSection'), list = el('lockedList');
+  if (!section || !list) return;
+  // Always shown (its star says completing needs at least one locked occurrence).
+  el('lockedHeadingText').innerHTML = `Locked (${lockedTotal.toLocaleString()})`
+    + reqMark('At least one locked occurrence is required to mark the word complete')
+    + (lockedTotal > lockedOccs.length ? ` · first ${lockedOccs.length.toLocaleString()} shown` : '');
+  list.innerHTML = lockedOccs.length ? ''
+    : '<div class="locked-empty">No locked occurrences yet. Fill in an occurrence below and lock it to add it here.</div>';
+  lockedOccs.forEach(occ => list.appendChild(occRow(occ, null)));
+}
+
+function occRow(occ, focused){
+  const locked = !!occ.is_locked;
+  const editing = !locked && contextEdit && contextEdit.occId === occ.id;
+  const row = document.createElement('div');
+  row.className = 'occ-row' + (occ.is_hidden ? ' occ-hidden' : '') + (locked ? ' occ-locked' : '')
+    + (occ.id === currentOccId ? ' active' : '');
+  row.dataset.id = occ.id;
+  const dialect = occ.dialect ? `<span class="dialect">${escapeHtml(occ.dialect)}</span>` : '';
+  const citation = occ.citation_style
+    ? `<span class="cite" title="Citation style of this work">Mode of Reference: <b>${escapeHtml(occ.citation_style)}</b></span>` : '';
+  row.innerHTML = `
       <div class="occ-row-top">
         <span class="book-loc">${escapeHtml(occ.abbreviation)}${dialect}${citation}</span>
         <div class="fill"></div>
-        <button class="eye-btn occ-edit"></button>
+        ${locked ? '' : '<button class="eye-btn occ-edit"></button>'}
         <button class="eye-btn occ-lock"></button>
-        <button class="eye-btn occ-eye"></button>
+        ${locked ? '' : '<button class="eye-btn occ-eye"></button>'}
       </div>
-      ${contextEdit && contextEdit.occId === occ.id ? contextEditorHtml(occ) : `
-      <div class="occ-context${occ.is_locked ? ' context-locked' : ''}"><span class="context-label">Context: </span>${escapeHtml(occ.context ?? occ.line_text)}</div>`}
-      ${contextEdit && contextEdit.occId === occ.id ? '' : `
+      ${editing ? contextEditorHtml(occ) : `
+      <div class="occ-context${locked ? ' context-locked' : ''}"><span class="context-label">Context: </span>${occ.context ?? escapeHtml(occ.line_text)}</div>
       <div class="occ-gm">
-        <div><span class="gm-label">Grammar:</span> ${gmValue(occ.grammar)}</div>
-        <div><span class="gm-label">Meaning:</span> ${gmValue(occ.meaning)}</div>
-        <div><span class="gm-label">Specification:</span> ${gmValue(occ.specification)}</div>
+        <div><span class="gm-label">Meaning:</span> ${gmHtml(meaningLabel(occ.meaning_id))}</div>
+        <div><span class="gm-label">Specification:</span> ${gmHtml(occ.specification)}</div>
       </div>`}
       <div class="context-note">${contextNote(occ)}</div>
       <div class="hidden-note">${occ.is_hidden ? hiddenNote(occ.hidden_changed_by_name, occ.hidden_changed_at) : ''}</div>
     `;
-    setEyeButton(row.querySelector('.occ-eye'), occ.is_hidden, 'occurrence', occLockReason());
-    setContextButtons(row, occ);
-    row.addEventListener('click', () => selectOccurrence(occ));   // no-op for hidden occurrences
-    row.querySelector('.occ-eye').addEventListener('click', e => {
-      e.stopPropagation();
-      toggleOccHidden(occ);
-    });
-    row.querySelector('.occ-edit').addEventListener('click', e => {
-      e.stopPropagation();
-      startContextEdit(occ);
-    });
-    row.querySelector('.occ-lock').addEventListener('click', e => {
-      e.stopPropagation();
-      toggleContextLock(occ);
-    });
-    const editor = row.querySelector('.ctx-editor');
-    if (editor) wireContextEditor(editor, occ, focused);
-    occList.appendChild(row);
-  });
-  entryWrap.scrollTop = scrollTop;
+  const eye = row.querySelector('.occ-eye');
+  if (eye) setEyeButton(eye, occ.is_hidden, 'occurrence', occLockReason());
+  setContextButtons(row, occ);
+  row.addEventListener('click', () => selectOccurrence(occ));   // no-op for hidden occurrences
+  if (eye) eye.addEventListener('click', e => { e.stopPropagation(); toggleOccHidden(occ); });
+  const edit = row.querySelector('.occ-edit');
+  if (edit) edit.addEventListener('click', e => { e.stopPropagation(); startContextEdit(occ); });
+  row.querySelector('.occ-lock').addEventListener('click', e => { e.stopPropagation(); toggleContextLock(occ); });
+  const editor = row.querySelector('.ctx-editor');
+  if (editor) wireContextEditor(editor, occ, focused);
+  return row;
 }
 
-// ================= occurrence context, grammar, meaning, specification (edit / lock) =================
-// Each occurrence has a curated context (NULL until edited, shown as the OCR line), and grammar,
-// meaning and specification (the exact citation; all empty until filled in). Editors paste the
-// relevant passage from "View Page Text", tidy it up, fill in the rest, save, and lock. One editor
-// and one lock cover all four. Line breaks are collapsed into spaces by the server. Only the last
+// ================= occurrence context, meaning, specification (edit / lock) =================
+// Each occurrence has a curated context (NULL until edited, shown as the OCR line), a meaning (one
+// of the word's numbered meanings, chosen from a dropdown) and a specification (the exact citation;
+// both empty until filled in). Grammar belongs to the word.
+// Editors paste the relevant passage from "View Page Text", tidy it up, fill in the rest, save, and
+// lock. One editor and one lock cover all three. Line breaks are collapsed into spaces by the server. Only the last
 // edit and lock change are kept, and only a real change counts as an edit (not locking, unlocking,
 // or saving without changes).
-const ENTRY_STATE_FIELDS = ['context', 'grammar', 'meaning', 'specification', 'edited_at', 'edited_by_name',
+const ENTRY_STATE_FIELDS = ['context', 'meaning_id', 'specification', 'edited_at', 'edited_by_name',
                             'is_locked', 'locked_at', 'locked_by_name'];
 
-const gmValue = v => v != null ? escapeHtml(v) : '<span class="gm-empty">—</span>';
+// A stored rich-text value (already only <b>/<i> and escaped text), or "—" when not set.
+const gmHtml = v => v != null ? v : '<span class="gm-empty">—</span>';
 
 // The context is (still) the OCR line: never edited, or locked unedited, which stores the OCR line.
-const isOcrContext = occ => occ.context == null || collapseSpaces(occ.context) === collapseSpaces(occ.line_text);
+const isOcrContext = occ => occ.context == null || collapseSpaces(occ.context) === collapseSpaces(escText(occ.line_text));
 
 function contextNote(occ){
   const parts = [];
@@ -988,17 +1558,16 @@ function contextEditorHtml(occ){
     ? `${escapeHtml(occ.edited_by_name || 'Someone')} changed this occurrence while you were editing; saving will be refused. Cancel to see their version.` : '';
   return `
       <div class="ctx-editor">
-        <label class="ctx-field">Context
-          <textarea class="ctx-input" data-field="context" rows="4" spellcheck="false"></textarea></label>
-        <label class="ctx-field">Grammar
-          <input class="ctx-input ctx-grammar" data-field="grammar" maxlength="200" placeholder="e.g. M, F, N, Adj, pres. 3sg"></label>
-        <label class="ctx-field">Meaning
-          <textarea class="ctx-input ctx-meaning" data-field="meaning" rows="2" maxlength="5000"></textarea></label>
-        <label class="ctx-field">Specification
-          <input class="ctx-input ctx-spec" data-field="specification" maxlength="500" placeholder="exact citation, e.g. verse 12, or act-page-line"></label>
+        <label class="ctx-field"><span>Context${REQ_LOCK}</span>
+          <div class="ctx-input ctx-context rt" data-field="context" aria-label="Context"></div></label>
+        <label class="ctx-field"><span>Meaning${REQ_LOCK}</span>
+          <select class="ctx-input ctx-meaning" data-field="meaning_id">${meaningOptions()}</select></label>
+        <label class="ctx-field"><span>Specification${REQ_LOCK}</span>
+          <div class="ctx-input ctx-spec rt" data-field="specification" aria-label="Specification"
+               data-placeholder="exact citation, e.g. verse 12, or act-page-line"></div></label>
         ${blocked || changed ? `<div class="ctx-warning">${blocked ? escapeHtml(blocked) : changed}</div>` : ''}
         <div class="ctx-actions">
-          <span class="ctx-hint">Line breaks become spaces · empty context = OCR line · Ctrl+Enter saves, Esc cancels</span>
+          <span class="ctx-hint">Ctrl+B bold · Ctrl+I italic · empty context = OCR line · Ctrl+Enter saves, Esc cancels</span>
           <button type="button" class="ctx-cancel">Cancel</button>
           <button type="button" class="primary ctx-save" ${blocked || changed ? 'disabled' : ''}>Save</button>
         </div>
@@ -1009,6 +1578,7 @@ function wireContextEditor(editor, occ, focused){
   editor.addEventListener('click', e => e.stopPropagation());   // don't re-select the occurrence (resets the PDF pan)
   editor.querySelectorAll('.ctx-input').forEach(input => {
     const field = input.dataset.field;
+    if (input.classList.contains('rt')) makeRich(input);
     input.value = contextEdit.draft[field];
     input.addEventListener('input', () => { contextEdit.draft[field] = input.value; });
     input.addEventListener('keydown', e => {
@@ -1017,7 +1587,8 @@ function wireContextEditor(editor, occ, focused){
     });
     if (focused && focused.field === field){
       input.focus();
-      input.setSelectionRange(focused.start, focused.end);
+      if (input.setSelectionRange) input.setSelectionRange(focused.start, focused.end);   // a text input
+      else if (input.dataset.rich) caretToEnd(input);                                     // a rich box
     }
   });
   editor.querySelector('.ctx-cancel').addEventListener('click', cancelContextEdit);
@@ -1025,8 +1596,17 @@ function wireContextEditor(editor, occ, focused){
 }
 
 // What the editor starts with: the current values (the OCR line for an unedited context).
-const entryDraft = occ => ({context: occ.context ?? occ.line_text, grammar: occ.grammar ?? '',
-                            meaning: occ.meaning ?? '', specification: occ.specification ?? ''});
+// meaning_id is kept as the dropdown's string value ('' = none) while editing.
+const entryDraft = occ => ({context: occ.context ?? escText(occ.line_text),   // rich text
+                            meaning_id: occ.meaning_id == null ? '' : String(occ.meaning_id),
+                            specification: occ.specification ?? ''});
+
+// The meaning dropdown: "—" (none) and the word's numbered meanings.
+function meaningOptions(){
+  const list = (currentWord && currentWord.meanings) || [];
+  return `<option value="">${list.length ? '—' : '— (add the word\'s meanings first)'}</option>`
+    + list.map(m => `<option value="${m.id}">${escapeHtml(`${m.number}. ${richPlain(m.meaning)}`)}</option>`).join('');
+}
 
 // Compared the way the server stores them (whitespace collapsed), so e.g. a trailing space or a
 // re-pasted identical text is not a change.
@@ -1057,13 +1637,21 @@ function cancelContextEdit(){
 }
 
 function applyOccContext(id, change){
-  const occ = occs.find(o => o.id === id);
-  if (!occ) return false;   // not on the shown page
-  const before = occFlags(occ);
+  const occ = findOcc(id);
+  if (!occ) return false;   // not shown
+  if (!!change.is_locked !== !!occ.is_locked){   // moves between the locked section and the list
+    countMeaningUse(occ.meaning_id, change.meaning_id);
+    occ.meaning_id = change.meaning_id;
+    reloadOccurrences(currentWord.id).catch(err => {
+      if (!(err instanceof AuthError)) updateStatus('Could not reload the occurrences: ' + err.message, true);
+    });
+    return true;
+  }
+  // An edit in place never changes the hidden/locked state (lock changes are handled above), so
+  // the counts stay as they are.
+  const meaningBefore = occ.meaning_id;
   ENTRY_STATE_FIELDS.forEach(k => { occ[k] = change[k]; });
-  const after = occFlags(occ);
-  occInfo.unlocked += after.unlocked - before.unlocked;
-  occInfo.missing += after.missing - before.missing;
+  countMeaningUse(meaningBefore, occ.meaning_id);
   renderOccList();
   updateWordCompleteUI();
   return true;
@@ -1080,7 +1668,8 @@ async function saveContextEdit(occ){
   }
   try {
     const r = await apiJson(`/api/occurrences/${occ.id}/entry`, {method: 'PUT',
-      body: JSON.stringify({...edit.draft, expected_edited_at: edit.baseEditedAt})});
+      body: JSON.stringify({...edit.draft, meaning_id: edit.draft.meaning_id ? Number(edit.draft.meaning_id) : null,
+                            expected_edited_at: edit.baseEditedAt})});
     if (contextEdit === edit) contextEdit = null;
     applyOccContext(occ.id, r);
     updateStatus(!r.changed ? 'No changes to save' : 'Saved' + (r.context == null ? ' (context is the OCR line)' : ''));
@@ -1102,8 +1691,13 @@ async function toggleContextLock(occ){
 }
 
 // ================= hide / unhide / export =================
+// Filled in by an editor (as the server's OCC_FILLED): these list first, and hiding one deletes it all.
+const isFilledOcc = o => o.context != null || o.meaning_id != null || o.specification != null;
+
 async function toggleOccHidden(occ){
   if (!canEdit || occLockReason()) return;
+  if (!occ.is_hidden && isFilledOcc(occ) && !confirm('This will delete all the information in this occurrence '
+      + '(context, meaning, specification and lock). Do you really want to continue?')) return;
   try {
     await api(`/api/occurrences/${occ.id}/hidden`, {method: 'PUT', body: JSON.stringify({hidden: !occ.is_hidden})});
     if (await reloadOccurrences(currentWord.id)){
@@ -1119,14 +1713,17 @@ async function toggleOccHidden(occ){
 // occurrence if it is still on the page and visible. Returns false if the user moved to another
 // word in the meantime.
 async function reloadOccurrences(wordId){
-  const data = await fetchOccPage(wordId, occInfo && currentWord && currentWord.id === wordId ? occInfo.page : 1);
+  const [data, locked] = await Promise.all([
+    fetchOccPage(wordId, occInfo && currentWord && currentWord.id === wordId ? occInfo.page : 1), fetchLocked(wordId)]);
   if (!currentWord || currentWord.id !== wordId) return false;
   setOccPage(data);
+  setLocked(locked);
   if (contextEdit && !occs.some(o => o.id === contextEdit.occId)) contextEdit = null;   // its row left the page
   renderOccList();
   updateWordCompleteUI();
-  if (occs.some(o => o.id === currentOccId && !o.is_hidden)) return true;
-  const first = occs.find(o => !o.is_hidden);
+  const selected = findOcc(currentOccId);
+  if (selected && !selected.is_hidden) return true;
+  const first = occs.find(o => !o.is_hidden) || lockedOccs[0];
   if (first) selectOccurrence(first);
   else clearPdfSelection(occInfo.visible ? 'All occurrences on this page are hidden.' : 'All occurrences of this entry are hidden.');
   return true;
@@ -1149,39 +1746,37 @@ async function toggleWordHidden(){
   }
 }
 
+// Saves a file the server sends (the Word exports).
+async function downloadFrom(url, filename){
+  const blob = await (await api(url)).blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+// Export dictionary entry: the entry as a Word file.
 async function exportCurrentWord(){
   if (!currentWord || !currentWord.is_complete) return;
   const w = currentWord;
   try {
-    const res = await api(`/api/words/${w.id}/export`);
-    const blob = await res.blob();
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `${w.word}_occurrences.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    updateStatus(`Exported visible occurrences of "${w.word}"`);
+    await downloadFrom(`/api/words/${w.id}/export`, `${headwordText(w.word, w.homograph)}.docx`);
+    updateStatus(`Exported the dictionary entry of "${w.word}" as a Word file`);
   } catch(err){
     if (!(err instanceof AuthError)) updateStatus('Export failed: ' + err.message, true);
   }
 }
 
+// Export completed (header): every completed word's entry, one paragraph each, as one Word file.
 async function exportAllCompleted(){
   const btn = el('exportAllBtn');
   btn.disabled = true;
   try {
-    const res = await api('/api/export/completed');
-    const blob = await res.blob();
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `completed_words_${new Date().toISOString().slice(0, 10)}.txt`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-    updateStatus('Exported all completed words');
+    await downloadFrom('/api/export/completed', `completed_entries_${new Date().toISOString().slice(0, 10)}.docx`);
+    updateStatus('Exported all completed entries as a Word file');
   } catch(err){
     if (!(err instanceof AuthError)) updateStatus('Export failed: ' + err.message, true);
   } finally {
@@ -1190,34 +1785,34 @@ async function exportAllCompleted(){
 }
 el('exportAllBtn').addEventListener('click', exportAllCompleted);
 
-// Same text as the export file, placed on the clipboard instead.
-async function copyTextToClipboard(text){
-  if (navigator.clipboard && window.isSecureContext){
-    await navigator.clipboard.writeText(text);
+// Formatted text (bold/italic) for pasting into Word, with a plain-text copy for other programs.
+async function copyRichToClipboard(html, text){
+  const doc = `<p>${html}</p>`;
+  if (navigator.clipboard && window.ClipboardItem && window.isSecureContext){
+    await navigator.clipboard.write([new ClipboardItem({
+      'text/html': new Blob([doc], {type: 'text/html'}), 'text/plain': new Blob([text], {type: 'text/plain'})})]);
     return;
   }
-  // Fallback for non-HTTPS origins, where the async clipboard API is unavailable.
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.cssText = 'position:fixed;top:0;left:0;opacity:0;';
-  document.body.appendChild(ta);
-  ta.select();
-  const ok = document.execCommand('copy');
-  ta.remove();
+  // Non-HTTPS origins (the LAN): fill the clipboard from a copy event, which can carry HTML too.
+  const onCopy = e => { e.clipboardData.setData('text/html', doc); e.clipboardData.setData('text/plain', text); e.preventDefault(); };
+  document.addEventListener('copy', onCopy);
+  let ok = false;
+  try { ok = document.execCommand('copy'); } finally { document.removeEventListener('copy', onCopy); }
   if (!ok) throw new Error('clipboard not available');
 }
 
+// Copy dictionary entry: the word's entry as one formatted paragraph (GET /api/words/{id}/entry).
 async function copyCurrentWord(){
   if (!currentWord || !currentWord.is_complete) return;
   const w = currentWord;
   const btn = el('copyBtn');
   try {
-    const text = await (await api(`/api/words/${w.id}/export`)).text();
-    await copyTextToClipboard(text);
-    updateStatus(`Copied visible occurrences of "${w.word}" to the clipboard`);
+    const entry = await apiJson(`/api/words/${w.id}/entry`);
+    await copyRichToClipboard(entry.html, entry.text);
+    updateStatus(`Copied the dictionary entry of "${w.word}" to the clipboard`);
     if (btn){
       btn.textContent = 'Copied ✓';
-      setTimeout(() => { if (btn.isConnected) btn.textContent = 'Copy'; }, 1500);
+      setTimeout(() => { if (btn.isConnected) btn.textContent = 'Copy dictionary entry'; }, 1500);
     }
   } catch(err){
     if (!(err instanceof AuthError)) updateStatus('Copy failed: ' + err.message, true);
@@ -1264,6 +1859,15 @@ function stopLiveUpdates(){
   if (liveEvents){ liveEvents.close(); liveEvents = null; }
 }
 
+// Browsers allow only about 6 open connections to one server (over HTTP), and each tab's event
+// stream holds one for as long as the tab is open, so with several tabs every further request
+// would hang. A hidden tab therefore closes its stream, and reopens it (catching up) when shown.
+document.addEventListener('visibilitychange', () => {
+  if (!me) return;
+  if (document.hidden) stopLiveUpdates();
+  else if (!liveEvents){ liveConnectedOnce = true; connectLiveUpdates(); }   // on open: re-fetch the word
+});
+
 function applyWordHidden(id, change){
   if (currentWord) refreshWordCounts().catch(() => {});
   jumpItems.forEach((w, i) => {
@@ -1296,6 +1900,13 @@ async function handleLiveEvent(ev){
       if (applyWordDerived(ev.id, ev.derivedfrom_iast) && byOther){
         updateStatus(`${ev.by_name} changed what this word derives from`);
       }
+    } else if (Object.values(WORD_ROWS).some(f => f.kind === ev.kind)){
+      const [field, f] = Object.entries(WORD_ROWS).find(([, f]) => f.kind === ev.kind);
+      if (applyWordRow(ev.id, field, ev[field]) && byOther) updateStatus(`${ev.by_name} changed the ${f.name} of this word`);
+    } else if (ev.kind === 'word_meanings'){
+      if (applyWordMeanings(ev.id, ev.meanings) && byOther) updateStatus(`${ev.by_name} changed the meanings of this word`);
+    } else if (ev.kind === 'word_iast'){
+      if (applyWordIast(ev.id, ev) && byOther) updateStatus(`${ev.by_name} changed the IAST of this word`);
     } else if (ev.kind === 'occurrence_entry' && currentWord && currentWord.id === ev.word_id){
       // On another page: re-fetch for the counts (the complete button depends on them).
       if ((applyOccContext(ev.id, ev) || await reloadOccurrences(ev.word_id)) && byOther){
@@ -1304,6 +1915,7 @@ async function handleLiveEvent(ev){
           : `${ev.locked_by_name} ${ev.is_locked ? 'locked' : 'unlocked'} an occurrence of this word`);
       }
     } else if (ev.kind === 'occurrence' && currentWord && currentWord.id === ev.word_id){
+      if (ev.cleared_meaning_id != null) countMeaningUse(ev.cleared_meaning_id, null);   // hiding cleared it
       if (await reloadOccurrences(ev.word_id) && byOther){
         updateStatus(`${ev.hidden_changed_by_name} ${verb} an occurrence of this word`);
       }
@@ -1327,6 +1939,9 @@ async function resyncCurrentWord(){
     applyWordHidden(id, fresh);
     applyWordComplete(id, fresh);
     applyWordDerived(id, fresh.derivedfrom_iast);
+    applyWordIast(id, fresh);
+    Object.keys(WORD_ROWS).forEach(field => applyWordRow(id, field, fresh[field]));
+    applyWordMeanings(id, fresh.meanings);
     await reloadOccurrences(id);
   } catch(err){
     if (!(err instanceof AuthError)) updateStatus('Could not refresh this word: ' + err.message, true);
@@ -1350,7 +1965,8 @@ function clearPdfSelection(message){
 async function selectOccurrence(occ){
   if (occ.is_hidden) return;   // hidden occurrences are inert
   currentOccId = occ.id;
-  document.querySelectorAll('#occList .occ-row').forEach(r => r.classList.toggle('active', +r.dataset.id === occ.id));
+  document.querySelectorAll('#occList .occ-row, #lockedList .occ-row')
+    .forEach(r => r.classList.toggle('active', +r.dataset.id === occ.id));
   bookTag.textContent = occ.abbreviation + (occ.dialect ? ' · ' + occ.dialect : '');
   const bbox = toBox(occ.bbox);
   activeHighlight = bbox ? {bookName: occ.pdf_name, pageNum: occ.page_number, bbox, lineBbox: toBox(occ.line_bbox),
