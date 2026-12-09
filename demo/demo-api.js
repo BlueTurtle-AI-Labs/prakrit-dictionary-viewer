@@ -760,8 +760,8 @@ route('PUT', '/api/words/(\\d+)/complete', ({m, body}) => {
 });
 
 // Why the word can't be completed yet (empty when it can), as api/words.py completion_problems: the
-// Prakrit IAST, the Sanskrit IAST, the grammar, at least one meaning, at least one locked occurrence,
-// and every meaning chosen by a locked occurrence. Unlocked occurrences don't block it.
+// Prakrit IAST, the grammar, at least one meaning, at least one locked occurrence, and every meaning
+// chosen by a locked occurrence. The Sanskrit IAST is optional; unlocked occurrences don't block it.
 const HIDDEN_PROBLEM = 'The word is hidden';
 function completionProblems(w){
   if (w.is_hidden) return [HIDDEN_PROBLEM];
@@ -769,7 +769,6 @@ function completionProblems(w){
   const unused = (w.meanings || []).map((m, i) => locked.some(o => o.meaning_id === m.id) ? null : String(i + 1)).filter(Boolean);
   const problems = [];
   if (!w.iast) problems.push('The Prakrit IAST is empty');
-  if (w.derivedfrom_iast == null) problems.push('The Sanskrit (derived-from) IAST is empty');
   if (w.grammar == null) problems.push('The grammar is empty');
   if (!(w.meanings || []).length) problems.push('The word has no meanings');
   if (!locked.length) problems.push('No occurrence is locked');
@@ -1358,26 +1357,47 @@ function wordListItem(w){
   return item;
 }
 
+// Contains (wordlist.py _contains_list): the text anywhere in the words, across all letters; Devanagari
+// searches the words, Latin the IAST ignoring diacritics. 3+ characters, else too_short; the count caps.
+const CONTAINS_MIN_CHARS = 3;
+function containsList(text, show, shown, page, pageSize){
+  text = text.split(/\s+/).join('');
+  const latin = hasLatin(text);
+  const q = latin ? fold(text) : text;
+  const result = {letter: '', prefix: text, match: 'contains', show, total: 0, total_capped: false,
+    page: 1, pages: 1, page_size: pageSize, items: []};
+  if (cpLen(q) < CONTAINS_MIN_CHARS) return {...result, too_short: CONTAINS_MIN_CHARS};
+  const all = db.sorted.filter(w => (latin ? (w.iast_ascii || '') : w.word).includes(q) && shown(w));
+  const total = Math.min(all.length, COUNT_CAP);
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  page = Math.min(page, pages);
+  return {...result, total, total_capped: all.length > COUNT_CAP, page, pages,
+    items: all.slice((page - 1) * pageSize, Math.min(page * pageSize, total)).map(wordListItem)};
+}
+
 route('GET', '/api/wordlist', ({q}) => {
   currentUser();
   let letter = q.get('letter') || '';
   let prefix = (q.get('prefix') || '').split(/\s+/).join('');
-  if (prefix && hasLatin(prefix)) prefix = fromIast(prefix);
+  const match = q.get('match') || 'prefix';
+  if (!['prefix', 'contains'].includes(match)) throw new HttpError(422, 'Unknown match');
   const show = q.get('show') || 'all';
   if (!['all', 'included', 'hidden', 'completed', 'duplicated'].includes(show)) throw new HttpError(422, 'Unknown show filter');
   const pageSize = Math.min(500, Math.max(10, Number(q.get('page_size') || 50)));
+  const byCopy = w => { const list = occsOf(w.id); return list.length > 0 && list.every(o => o.copied_from != null); };
+  const shown = {hidden: w => w.is_hidden, included: w => !w.is_hidden, completed: w => w.is_complete,
+    duplicated: byCopy}[show] || (() => true);
+  if (match === 'contains') return containsList(prefix, show, shown, Math.max(1, Number(q.get('page') || 1)), pageSize);
+  if (prefix && hasLatin(prefix)) prefix = fromIast(prefix);
   if (prefix){
     letter = letterOf(prefix);
     if (cpLen(prefix) === 1 && letter !== OTHER) prefix = '';
   } else if (letter !== OTHER && !LETTERS.has(letter)) throw new HttpError(422, 'Unknown letter');
   const inScope = prefix ? w => w.word.startsWith(prefix) : w => letterOf(w.word) === letter;
-  const byCopy = w => { const list = occsOf(w.id); return list.length > 0 && list.every(o => o.copied_from != null); };
-  const shown = {hidden: w => w.is_hidden, included: w => !w.is_hidden, completed: w => w.is_complete,
-    duplicated: byCopy}[show] || (() => true);
   const all = db.sorted.filter(w => inScope(w) && shown(w));
   const pages = Math.max(1, Math.ceil(all.length / pageSize));
   const page = Math.min(Math.max(1, Number(q.get('page') || 1)), pages);
-  return {letter, prefix, show, total: all.length, page, pages, page_size: pageSize,
+  return {letter, prefix, match: 'prefix', show, total: all.length, page, pages, page_size: pageSize,
     items: all.slice((page - 1) * pageSize, page * pageSize).map(wordListItem)};
 });
 

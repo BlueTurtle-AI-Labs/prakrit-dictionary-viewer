@@ -24,9 +24,17 @@
 
   <div id="wlBody" hidden>
     <div class="wl-tools">
-      <label class="wl-field">Starts with
-        <input id="wlPrefix" class="wl-prefix" type="search" spellcheck="false" autocomplete="off" maxlength="100"
-               placeholder="e.g. पइट्ठ or paiṭṭha" title="List only the words that start with these letters (Devanagari or IAST). Clicking a letter above clears it."></label>
+      <div class="wl-field">Search
+        <div class="wl-search">
+          <select id="wlMatch" aria-label="How to match"
+                  title="Starts with: the words beginning with the text. Contains: the words with the text anywhere in them, across all letters (3 or more characters).">
+            <option value="prefix">Starts with</option>
+            <option value="contains">Contains</option>
+          </select>
+          <input id="wlPrefix" class="wl-prefix" type="search" spellcheck="false" autocomplete="off" maxlength="100"
+                 placeholder="e.g. पइट्ठ or paiṭṭha" aria-label="Search text"
+                 title="Devanagari or IAST. Clicking a letter above clears it.">
+        </div></div>
       <label class="wl-field">Show
         <select id="wlShow">
           <option value="all">All words</option>

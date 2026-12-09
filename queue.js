@@ -129,8 +129,7 @@ function render(){
       ${q.mine.length ? table(['Word', 'Assigned', 'Stage', 'Ready', ''], q.mine.map(myRow))
         : '<p class="prog-note">No words are assigned to you. Take words on the <a href="wordlist.html">Word list</a> with <b>Assign to me</b>.</p>'}
       <p class="prog-note">${chiefNote}Work on a word in the dictionary (Open it with its link). A word can be sent for review
-        once it meets the completion rules: Prakrit IAST, Sanskrit IAST, grammar, at least one meaning, at least one locked
-        occurrence, and every meaning used by a locked occurrence.</p>
+        once it meets the completion rules: Prakrit IAST, grammar, at least one meaning, at least one locked occurrence, and every meaning used by a locked occurrence.</p>
     </section>
     <div class="prog-foot"><span class="spacer"></span><button id="refreshBtn" type="button">Refresh</button></div>`;
   el('refreshBtn').addEventListener('click', load);

@@ -21,7 +21,8 @@ const DUPLICATE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="no
 let me = null;
 let canEdit = false;
 let letters = null;        // /api/wordlist/letters
-let state = {letter: '', prefix: '', show: 'all', page: 1, page_size: 50};
+// prefix: the search text; match: 'prefix' (Starts with) or 'contains' (anywhere in the word, 3+ characters).
+let state = {letter: '', prefix: '', match: 'prefix', show: 'all', page: 1, page_size: 50};
 let prefixTimer = null;
 let data = null;           // the current page from /api/wordlist
 let loadSeq = 0;
@@ -91,6 +92,7 @@ function readUrl(){
   state = {
     letter: p.get('letter') || '',
     prefix: (p.get('prefix') || '').trim(),
+    match: p.get('match') === 'contains' ? 'contains' : 'prefix',
     show: ['included', 'hidden', 'completed', 'duplicated'].includes(p.get('show')) ? p.get('show') : 'all',
     page: Math.max(1, parseInt(p.get('page'), 10) || 1),
     page_size: [25, 50, 100, 200, 500].includes(+p.get('size')) ? +p.get('size') : 50,
@@ -101,6 +103,7 @@ function writeUrl(replace = false){
   const p = new URLSearchParams();
   if (state.letter) p.set('letter', state.letter);
   if (state.prefix) p.set('prefix', state.prefix);
+  if (state.match === 'contains') p.set('match', 'contains');
   if (state.show !== 'all') p.set('show', state.show);
   if (state.page > 1) p.set('page', state.page);
   if (state.page_size !== 50) p.set('size', state.page_size);
@@ -111,6 +114,8 @@ function writeUrl(replace = false){
 
 function syncControls(){
   if (el('wlPrefix').value.trim() !== state.prefix) el('wlPrefix').value = state.prefix;
+  el('wlMatch').value = state.match;
+  el('wlPrefix').placeholder = state.match === 'contains' ? 'e.g. णाह or naha (3+ characters)' : 'e.g. पइट्ठ or paiṭṭha';
   el('wlShow').value = state.show;
   el('wlPageSize').value = String(state.page_size);
 }
@@ -161,7 +166,8 @@ el('alphabet').addEventListener('click', e => {
 async function loadPage(keepScroll = false){
   if (!state.letter && !state.prefix){
     el('wlBody').hidden = false;
-    el('wlTableWrap').innerHTML = '<p class="prog-message">Pick a letter above, or type the first letters of a word in <b>Starts with</b>.</p>';
+    el('wlTableWrap').innerHTML = '<p class="prog-message">Pick a letter above, or type in <b>Search</b>: the first letters of a word '
+      + '(<b>Starts with</b>), or 3 or more characters found anywhere in it (<b>Contains</b>).</p>';
     el('wlSummary').textContent = '';
     document.querySelectorAll('[data-pager]').forEach(p => { p.innerHTML = ''; });
     return;
@@ -170,12 +176,16 @@ async function loadPage(keepScroll = false){
   el('wlBody').hidden = false;
   el('wlTableWrap').classList.add('is-loading');
   const q = new URLSearchParams({show: state.show, page: state.page, page_size: state.page_size});
-  if (state.prefix) q.set('prefix', state.prefix); else q.set('letter', state.letter);
+  if (state.prefix){
+    q.set('prefix', state.prefix);
+    if (state.match === 'contains') q.set('match', 'contains');
+  } else q.set('letter', state.letter);
   try {
     const d = await api('/api/wordlist?' + q);
     if (seq !== loadSeq) return;
     data = d;
-    // The server works out the letter from the prefix (and drops a one-letter prefix).
+    // The server works out the letter from the prefix (and drops a one-letter prefix). Contains
+    // searches all letters: no letter is selected.
     if (d.page !== state.page || d.letter !== state.letter || (state.prefix && !d.prefix)){
       const letterChanged = d.letter !== state.letter;
       state = {...state, page: d.page, letter: d.letter, prefix: d.prefix ? state.prefix : ''};
@@ -299,9 +309,18 @@ function renderTable(keepScroll){
   const d = data;
   const what = {hidden: 'hidden words', included: 'visible words', completed: 'completed words',
     duplicated: 'duplicated words'}[d.show] || 'words';
-  const where = d.prefix ? `starting with ${d.prefix}`
+  const contains = d.match === 'contains';
+  const where = contains ? `containing ${d.prefix}` : d.prefix ? `starting with ${d.prefix}`
     : d.letter === 'other' ? 'starting with other characters' : `starting with ${d.letter}`;
-  el('wlSummary').textContent = `${fmt(d.total)} ${what} ${where}`;
+  if (d.too_short){
+    el('wlSummary').textContent = '';
+    el('wlTableWrap').innerHTML = `<p class="prog-message"><b>Contains</b> needs at least ${d.too_short} characters `
+      + '(shorter ones match too much of the dictionary). Type more, or use <b>Starts with</b>.</p>';
+    renderPagers();
+    return;
+  }
+  el('wlSummary').textContent = `${fmt(d.total)}${d.total_capped ? '+' : ''} ${what} ${where}`
+    + (d.total_capped ? ` (only the first ${fmt(d.total)} are listed; type more to narrow it down)` : '');
   if (!d.items.length){
     el('wlTableWrap').innerHTML = `<p class="prog-message">No ${what} ${escapeHtml(where)}.</p>`;
   } else {
@@ -390,8 +409,14 @@ async function changeAssignment(btn){
 }
 
 // ---------------------------------------------------------------- controls
-// Starts with: lists the words beginning with what is typed (after a short pause). Emptying it goes
-// back to the whole letter.
+// Search: lists the words beginning with what is typed (Starts with) or having it anywhere in them
+// (Contains, 3+ characters), after a short pause. Emptying it goes back to the whole letter.
+el('wlMatch').addEventListener('change', () => {
+  state = {...state, match: el('wlMatch').value, page: 1};
+  syncControls();
+  writeUrl();
+  if (state.prefix) loadPage();
+});
 el('wlPrefix').addEventListener('input', () => {
   clearTimeout(prefixTimer);
   prefixTimer = setTimeout(() => {

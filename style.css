@@ -717,6 +717,7 @@
   .wl-field input:focus,.wl-field select:focus,.wl-pageinput:focus{outline:none;border-color:var(--accent);}
   .wl-field input,.wl-field select{box-sizing:border-box;height:32px;padding-top:0;padding-bottom:0;}   /* one height for Starts with, Show and Per page */
   .wl-field .wl-prefix{width:200px;font-family:'Noto Serif Devanagari',Georgia,serif;font-size:15px;}
+  .wl-search{display:flex;gap:4px;}
   .wl-pager{display:flex;align-items:center;gap:4px;font-size:13px;}
   .wl-pager button{padding:4px 9px;}
   .wl-pageinfo{display:flex;align-items:center;gap:5px;margin:0 4px;white-space:nowrap;}

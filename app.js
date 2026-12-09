@@ -594,7 +594,7 @@ function renderWord(){
              spellcheck="false" autocomplete="off" aria-label="IAST transliteration of the word">${REQ_COMPLETE}</span>
       <span class="derived-sign" title="derived from">&lt;</span>
       <span class="req-field"><input id="derivedInput" class="derived-input" maxlength="500" spellcheck="false"
-             autocomplete="off" placeholder="Sanskrit, in IAST" aria-label="Derived from (Sanskrit, IAST)">${REQ_COMPLETE}</span>
+             autocomplete="off" placeholder="Sanskrit, in IAST" aria-label="Derived from (Sanskrit, IAST)"></span>
     </div>
     <div class="alt-forms-row">
       <label for="altFormsInput" class="alt-forms-label">Alternative forms:</label>
@@ -771,8 +771,8 @@ function setContextButtons(row, occ){
 }
 
 // What still stops the word from being completed (the server checks the same; the fields involved
-// are marked with a star): the Prakrit IAST, the Sanskrit (derived-from) IAST, the grammar, at least
-// one meaning, at least one locked occurrence, and every meaning chosen by a locked occurrence.
+// are marked with a star): the Prakrit IAST, the grammar, at least one meaning, at least one locked
+// occurrence, and every meaning chosen by a locked occurrence. The Sanskrit IAST is optional.
 function completionBlockers(){
   const w = currentWord;
   if (!w) return [];
@@ -782,7 +782,6 @@ function completionBlockers(){
   const unused = lockedOccs.length < lockedTotal ? []
     : meanings.filter(m => !lockedOccs.some(o => o.meaning_id === m.id)).map(m => m.number);
   return [!w.iast && 'The Prakrit IAST is empty',
-          w.derivedfrom_iast == null && 'The Sanskrit (derived-from) IAST is empty',
           w.grammar == null && 'The grammar is empty',
           !meanings.length && 'The word has no meanings',
           !locked && 'No occurrence is locked',
@@ -2260,15 +2259,6 @@ pageTextBtn.addEventListener('click', () => {
   pageTextEl.hidden = !textMode;
   updateZoomButtons();
   if (textMode) renderPageText(true);
-});
-
-// ---- keyboard: left/right move between words, unless typing ----
-window.addEventListener('keydown', e => {
-  const tag = document.activeElement.tagName;
-  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-  if (!currentWord || !loginOverlay.hidden) return;
-  if (e.key === 'ArrowLeft' && currentWord.prev_id != null) goToWordId(currentWord.prev_id);
-  if (e.key === 'ArrowRight' && currentWord.next_id != null) goToWordId(currentWord.next_id);
 });
 
 init();
