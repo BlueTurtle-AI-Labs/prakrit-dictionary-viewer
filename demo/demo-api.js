@@ -922,13 +922,63 @@ route('GET', '/api/words/(\\d+)/entry', ({m}) => {
   return {word: w.word, homograph: h, html, text};
 });
 
-// ---- a minimal Word (.docx) file (api/docx.py): a zip of three XML parts, stored uncompressed
+// ---- a minimal Word (.docx) file (api/docx.py): a zip of XML parts and the embedded fonts, stored
+// uncompressed. Roman text in Gandhari Unicode (gur.ttf), Devanagari in Sanskrit 2003 (Sanskrit2003.ttf),
+// through the run fonts' ascii/hAnsi and complex-script (cs) slots; both embedded as obfuscated .odttf
+// parts, fetched from demo/fonts/ on the first export. A font that can't be fetched is named, not embedded.
 const DOCX_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const LATIN_FONT = 'Gandhari Unicode', DEVANAGARI_FONT = 'Sanskrit 2003';
+const DOCX_FONTS = [   // name, file, fixed key (as api/docx.py)
+  [LATIN_FONT, 'gur.ttf', '{6B1F3C2A-4D5E-4F60-8A71-92B3C4D5E6F7}'],
+  [DEVANAGARI_FONT, 'Sanskrit2003.ttf', '{0A1B2C3D-4E5F-4061-8273-94A5B6C7D8E9}'],
+];
+const RUN_FONTS = `<w:rFonts w:ascii="${LATIN_FONT}" w:hAnsi="${LATIN_FONT}" w:eastAsia="${LATIN_FONT}" w:cs="${DEVANAGARI_FONT}"/>`;
+const XML_HEAD = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n';
+const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
 const DOCX_PARTS = {
-  '[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n<Default Extension="xml" ContentType="application/xml"/>\n<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>\n</Types>',
-  '_rels/.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>\n</Relationships>',
+  '[Content_Types].xml': XML_HEAD + '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n<Default Extension="xml" ContentType="application/xml"/>\n<Default Extension="odttf" ContentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"/>\n<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>\n<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>\n<Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>\n<Override PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"/>\n</Types>',
+  '_rels/.rels': XML_HEAD + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n<Relationship Id="rId1" Type="${REL}/officeDocument" Target="word/document.xml"/>\n</Relationships>`,
+  'word/_rels/document.xml.rels': XML_HEAD + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n<Relationship Id="rId1" Type="${REL}/styles" Target="styles.xml"/>\n<Relationship Id="rId2" Type="${REL}/settings" Target="settings.xml"/>\n<Relationship Id="rId3" Type="${REL}/fontTable" Target="fontTable.xml"/>\n</Relationships>`,
+  'word/styles.xml': XML_HEAD + `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n<w:docDefaults><w:rPrDefault><w:rPr>${RUN_FONTS}</w:rPr></w:rPrDefault></w:docDefaults>\n</w:styles>`,
+  'word/settings.xml': XML_HEAD + '<w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n<w:embedTrueTypeFonts/>\n</w:settings>',
 };
 const xmlEscape = t => t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Font obfuscation of ECMA-376 Part 1, 17.8.1: the first 32 bytes XORed with the key's GUID bytes,
+// taken from its last hex pair to its first.
+function obfuscate(font, key){
+  const hex = key.replace(/[{}-]/g, ''), k = [];
+  for (let i = 30; i >= 0; i -= 2) k.push(parseInt(hex.slice(i, i + 2), 16));
+  const out = new Uint8Array(font);
+  for (let i = 0; i < 32 && i < out.length; i++) out[i] ^= k[i % 16];
+  return out;
+}
+let docxFonts = null;   // [[name, key, odttf bytes or null]]
+function loadDocxFonts(){
+  if (!docxFonts) docxFonts = Promise.all(DOCX_FONTS.map(([name, file, key]) =>
+    realFetch(new URL('fonts/' + file, SCRIPT_URL))
+      .then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
+      .then(buf => [name, key, buf && obfuscate(buf, key)])));
+  return docxFonts;
+}
+function fontParts(fonts){   // word/fontTable.xml, its rels and the .odttf parts
+  const table = [], rels = [], files = [];
+  let n = 0;
+  for (const [name, key, data] of fonts){
+    let embed = '';
+    if (data){
+      n++;
+      embed = `<w:embedRegular r:id="rId${n}" w:fontKey="${key}"/>`;
+      rels.push(`<Relationship Id="rId${n}" Type="${REL}/font" Target="fonts/font${n}.odttf"/>`);
+      files.push([`word/fonts/font${n}.odttf`, data]);
+    }
+    table.push(`<w:font w:name="${xmlEscape(name)}"><w:charset w:val="00"/><w:family w:val="auto"/><w:pitch w:val="variable"/>${embed}</w:font>`);
+  }
+  return [
+    ['word/fontTable.xml', XML_HEAD + `<w:fonts xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="${REL}">${table.join('')}</w:fonts>`],
+    ['word/_rels/fontTable.xml.rels', XML_HEAD + `<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${rels.join('')}</Relationships>`],
+    ...files];
+}
 
 // Bold and italic for both Latin and complex scripts (Word treats Devanagari as a complex script).
 function paragraphXml(rich){
@@ -939,9 +989,9 @@ function paragraphXml(rich){
     for (const n of node.childNodes){
       if (n.nodeType === Node.TEXT_NODE){
         if (!n.nodeValue) continue;
-        const props = (depth.B ? '<w:b/><w:bCs/>' : '') + (depth.I ? '<w:i/><w:iCs/>' : '')
+        const props = RUN_FONTS + (depth.B ? '<w:b/><w:bCs/>' : '') + (depth.I ? '<w:i/><w:iCs/>' : '')
           + (depth.SUP ? '<w:vertAlign w:val="superscript"/>' : '');
-        runs.push(`<w:r>${props ? `<w:rPr>${props}</w:rPr>` : ''}<w:t xml:space="preserve">${xmlEscape(n.nodeValue)}</w:t></w:r>`);
+        runs.push(`<w:r><w:rPr>${props}</w:rPr><w:t xml:space="preserve">${xmlEscape(n.nodeValue)}</w:t></w:r>`);
       } else if (n.nodeType === Node.ELEMENT_NODE){
         const t = n.tagName in depth ? n.tagName : null;
         if (t) depth[t]++;
@@ -963,11 +1013,11 @@ function crc32(bytes){
   for (const b of bytes) c = CRC_TABLE[(c ^ b) & 0xFF] ^ (c >>> 8);
   return (c ^ 0xFFFFFFFF) >>> 0;
 }
-function zip(files){   // [[name, text]] -> Uint8Array (no compression)
+function zip(files){   // [[name, text or Uint8Array]] -> Uint8Array (no compression)
   const enc = new TextEncoder(), local = [], central = [];
   let offset = 0;
-  for (const [name, text] of files){
-    const nb = enc.encode(name), data = enc.encode(text), crc = crc32(data);
+  for (const [name, content] of files){
+    const nb = enc.encode(name), data = typeof content === 'string' ? enc.encode(content) : content, crc = crc32(data);
     const head = (sig, extra) => {
       const h = new DataView(new ArrayBuffer(extra));
       h.setUint32(0, sig, true);
@@ -995,27 +1045,29 @@ function zip(files){   // [[name, text]] -> Uint8Array (no compression)
   for (const p of parts){ out.set(p, i); i += p.length; }
   return out;
 }
-function docx(paragraphs){
+async function docx(paragraphs){
   const body = paragraphs.map(paragraphXml).join('');
   return zip([...Object.entries(DOCX_PARTS), ['word/document.xml',
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n<w:body>${body}<w:sectPr/></w:body>\n</w:document>`]]);
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\n<w:body>${body}<w:sectPr/></w:body>\n</w:document>`],
+    ...fontParts(await loadDocxFonts())]);
 }
 function download(data, type, filename){
   return new Response(data, {status: 200, headers: {'Content-Type': type,
     'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`}});
 }
 
-route('GET', '/api/words/(\\d+)/export', ({m}) => {
+route('GET', '/api/words/(\\d+)/export', async ({m}) => {
   currentUser();
   const w = getWord(m[1]);
   if (!w.is_complete) throw new HttpError(409, 'Only completed words can be exported; mark the word complete first');
-  return download(docx([entryHtml(w)]), DOCX_TYPE, `${headwordText(w.word, homographOf(w))}.docx`);
+  const name = `${headwordText(w.word, homographOf(w))}.docx`, entry = entryHtml(w);
+  return download(await docx([entry]), DOCX_TYPE, name);
 });
 
-route('GET', '/api/export/completed', () => {
+route('GET', '/api/export/completed', async () => {
   currentUser();
-  return download(docx(db.sorted.filter(w => w.is_complete).map(entryHtml)), DOCX_TYPE,
-    `completed_entries_${stamp(new Date())}.docx`);
+  const entries = db.sorted.filter(w => w.is_complete).map(entryHtml);
+  return download(await docx(entries), DOCX_TYPE, `completed_entries_${stamp(new Date())}.docx`);
 });
 
 // ---------------------------------------------------------------- PDFs
@@ -1427,7 +1479,7 @@ async function handle(url, init){
     try { body = JSON.parse(init.body); } catch(e){ return json(422, {detail: 'The request body is not valid JSON'}); }
   }
   try {
-    const out = r.fn({m: path.match(r.re), q: url.searchParams, body: body || {}});
+    const out = await r.fn({m: path.match(r.re), q: url.searchParams, body: body || {}});
     return out instanceof Response ? out : json(200, out);
   } catch(err){
     if (err instanceof HttpError) return json(err.status, {detail: err.message});
