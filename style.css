@@ -600,6 +600,8 @@
   .q-actions{text-align:right;white-space:nowrap;}
   .q-actions button{padding:3px 10px;font-size:12px;margin-left:4px;}
   .q-warn{color:var(--danger);font-style:normal;}
+  .q-pager{display:flex;align-items:center;justify-content:flex-end;gap:8px;margin-top:8px;font-size:12px;color:var(--muted);}
+  .q-pager button{padding:3px 10px;font-size:12px;}
   .removed-users{list-style:none;margin:8px 0 0;padding:0;font-size:13px;}
   .removed-users li{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:5px 0;border-top:1px solid var(--line);}
   .removed-users button{padding:3px 10px;font-size:12px;}

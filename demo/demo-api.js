@@ -1269,6 +1269,43 @@ route('GET', '/api/queue', () => {
   return {mine, to_review: toReview, chief_editor: chief && {id: chief.id, display_name: chief.display_name}};
 });
 
+// History: your finished work, newest first (api/queue.py my_history). The words you sent for review
+// (your latest assignment of each that went on to review or done) and, for a chief editor or admin,
+// the words they marked complete.
+route('GET', '/api/queue/history', ({q}) => {
+  const user = requireRole('editor');
+  const pageSize = Math.max(10, Math.min(200, Number(q.get('page_size')) || 50));
+  const finished = a => a.status === 'review' || a.status === 'done';
+  const latest = (list) => list.reduce((x, a) => !x || a.id > x.id ? a : x, null);
+  const sent = new Map();
+  for (const a of db.assignments.values()){
+    if (a.editor_id !== user.id || !finished(a)) continue;
+    if (!sent.has(a.word_id) || a.id > sent.get(a.word_id).id) sent.set(a.word_id, a);
+  }
+  const ids = new Set(sent.keys());
+  if (ROLE_RANK[user.role] >= ROLE_RANK.chief_editor)
+    for (const w of db.words.values()) if (w.is_complete && w.completed_by === user.id) ids.add(w.id);
+  const time = iso => iso ? Date.parse(iso) : -Infinity;
+  const rows = [...ids].map(id => {
+    const w = db.words.get(id), s = sent.get(id) || null;
+    const last = latest([...db.assignments.values()].filter(a => a.word_id === id && finished(a)));
+    return {w, s, last, happened: Math.max(w.is_complete ? time(w.completed_at) : -Infinity, time(s?.submitted_at))};
+  }).sort((a, b) => b.happened - a.happened || b.w.id - a.w.id);
+  const total = rows.length;
+  const completed = rows.filter(r => r.w.is_complete).length;
+  const inReview = rows.filter(r => !r.w.is_complete && r.s?.status === 'review').length;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.max(1, Math.min(pages, Number(q.get('page')) || 1));
+  const items = rows.slice((page - 1) * pageSize, page * pageSize).map(({w, s, last, happened}) => ({
+    word_id: w.id, word: w.word, homograph: homographOf(w), iast: w.iast, occ_count: occCount(w.id),
+    is_hidden: w.is_hidden, is_complete: w.is_complete, completed_at: w.completed_at,
+    completed_by_name: userName(w.completed_by), status: s ? s.status : null,
+    submitted_at: s?.submitted_at || last?.submitted_at || null,
+    reviewer_name: s ? userName(s.reviewer_id) : null, editor_name: last ? userName(last.editor_id) : null,
+    happened_at: happened === -Infinity ? null : new Date(happened).toISOString()}));
+  return {total, completed, in_review: inReview, items, page, pages, page_size: pageSize};
+});
+
 // ---------------------------------------------------------------- users (admins)
 const ROLES = Object.keys(ROLE_RANK);
 const USERNAME_RE = /^[A-Za-z0-9._-]{2,40}$/;

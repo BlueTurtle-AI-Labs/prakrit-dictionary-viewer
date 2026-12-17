@@ -1,7 +1,8 @@
 // Word queue page (editors and up): the words assigned to you, and for chief editors the words sent
 // to them for review. An editor works on a word in the dictionary, then sends it for review to their
 // chief editor (only once it meets the completion rules); the chief editor completes it or sends it
-// back. Words are taken on the word list (Assigned to). The API is api/queue.py.
+// back. Words are taken on the word list (Assigned to). History lists the work you have finished: words
+// you sent for review, and for chief editors the words they completed. The API is api/queue.py.
 const el = id => document.getElementById(id);
 const box = el('queue');
 // Keep in sync with ROLE_RANK in api/auth.py, frontend/app.js and frontend/wordlist.js.
@@ -9,6 +10,8 @@ const ROLE_RANK = {viewer: 1, editor: 2, chief_editor: 3, admin: 4};
 const SUP_DIGITS = '⁰¹²³⁴⁵⁶⁷⁸⁹';
 let me = null;
 let queue = null;
+let history = null;       // a page of GET /api/queue/history
+let historyPage = 1;
 let flash = {text: '', error: false};
 let reloadTimer = null;
 
@@ -52,7 +55,8 @@ async function api(path, method = 'GET', body){
 
 async function load(){
   try {
-    queue = await api('/api/queue');
+    [queue, history] = await Promise.all([api('/api/queue'), api('/api/queue/history?page=' + historyPage)]);
+    historyPage = history.page;
   } catch(err){
     if (!['Not logged in', 'Forbidden'].includes(err.message)) showMessage('Could not load the queue: ' + escapeHtml(err.message));
     return;
@@ -106,6 +110,35 @@ function reviewRow(it){
       <button type="button" data-return="${it.word_id}" title="Send this word back to ${escapeHtml(it.editor_name)}">Send back</button></td></tr>`;
 }
 
+// History: when you sent it, and where it is now (with the chief editor, completed, or reopened).
+function historyRow(it){
+  const stage = it.is_complete
+    ? `<span class="q-ready">Completed ✓</span> <span class="muted">${escapeHtml(formatWhen(it.completed_at))}`
+      + (it.completed_by_name && it.completed_by_name !== me.display_name ? ` by ${escapeHtml(it.completed_by_name)}` : '') + '</span>'
+    : it.is_hidden ? '<span class="muted">Hidden</span>'
+    : it.status === 'review' ? `<span class="muted">With ${escapeHtml(it.reviewer_name || 'your chief editor')} for review</span>`
+    : '<span class="muted" title="Completed once, then reopened">Reopened</span>';
+  const editor = isChief() ? `<td>${escapeHtml(it.editor_name) || '—'}</td>` : '';
+  return `<tr><td>${wordCell(it)}</td>${editor}<td class="muted">${escapeHtml(formatWhen(it.submitted_at)) || '—'}</td>
+    <td>${stage}</td></tr>`;
+}
+
+function historySection(){
+  const h = history;
+  const what = isChief() ? 'the words you sent for review or marked complete' : 'the words you sent for review';
+  const counts = `${h.completed} completed` + (h.in_review ? `, ${h.in_review} waiting for review` : '');
+  const pager = h.pages > 1 ? `<div class="q-pager">
+      <button type="button" data-hpage="${h.page - 1}" ${h.page <= 1 ? 'disabled' : ''} title="Newer words">◀ Newer</button>
+      <span>Page ${h.page} of ${h.pages}</span>
+      <button type="button" data-hpage="${h.page + 1}" ${h.page >= h.pages ? 'disabled' : ''} title="Older words">Older ▶</button></div>` : '';
+  const head = isChief() ? ['Word', 'Editor', 'Sent for review', 'Now'] : ['Word', 'Sent for review', 'Now'];
+  return `<section class="prog-card">
+      <div class="prog-label">History (${h.total})</div>
+      ${h.total ? `<p class="prog-note">Newest first: ${what}. ${counts}.</p>${table(head, h.items.map(historyRow))}${pager}`
+        : `<p class="prog-note">Nothing yet. Here you will see ${what}.</p>`}
+    </section>`;
+}
+
 function table(head, rows){
   return `<div class="table-wrap"><table class="users-table queue-table"><thead><tr>${head.map(h => `<th>${h}</th>`).join('')}</tr></thead>
     <tbody>${rows.join('')}</tbody></table></div>`;
@@ -131,6 +164,7 @@ function render(){
       <p class="prog-note">${chiefNote}Work on a word in the dictionary (Open it with its link). A word can be sent for review
         once it meets the completion rules: Prakrit IAST, grammar, at least one meaning, at least one locked occurrence, and every meaning used by a locked occurrence.</p>
     </section>
+    ${historySection()}
     <div class="prog-foot"><span class="spacer"></span><button id="refreshBtn" type="button">Refresh</button></div>`;
   el('refreshBtn').addEventListener('click', load);
 }
@@ -150,6 +184,7 @@ async function act(btn, path, body, okText){
 box.addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b || b.disabled || !queue) return;
+  if (b.dataset.hpage){ historyPage = +b.dataset.hpage; load(); return; }
   const find = id => [...queue.mine, ...queue.to_review].find(x => x.word_id === id);
   const name = id => { const it = find(id); return it ? headwordText(it.word, it.homograph) : 'the word'; };
   if (b.dataset.submit) act(b, `/api/words/${b.dataset.submit}/submit`, null, `Sent ${name(+b.dataset.submit)} for review`);
@@ -158,8 +193,9 @@ box.addEventListener('click', e => {
   else if (b.dataset.complete) act(b, `/api/words/${b.dataset.complete}/complete`, {complete: true}, `Marked ${name(+b.dataset.complete)} complete`);
 });
 
-// Live updates: changes to a word in the queue (edits in the dictionary change what is missing),
-// and words sent to this chief editor, reload the queue after a short pause.
+// Live updates: changes to a word in the queue or the history (edits in the dictionary change what is
+// missing; a word may be completed or reopened), and words sent to this chief editor, reload the queue
+// after a short pause.
 function reloadSoon(){
   clearTimeout(reloadTimer);
   reloadTimer = setTimeout(load, 800);
@@ -175,7 +211,7 @@ function startLiveUpdates(){
     try { ev = JSON.parse(e.data); } catch(err){ return; }
     if (!queue) return;
     const id = ev.word_id ?? ev.id;
-    const listed = [...queue.mine, ...queue.to_review].some(x => x.word_id === id);
+    const listed = [...queue.mine, ...queue.to_review, ...(history ? history.items : [])].some(x => x.word_id === id);
     if (listed || ev.kind === 'word_assignment' || ev.kind === 'resync') reloadSoon();
   });
 }
